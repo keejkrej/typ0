@@ -31,7 +31,10 @@ pub fn read(cfg: app.config.Config, name: str, text: str) -> Option<(str, str)> 
     let name = name.clone()
     let text = text.trim()
     let word = first_word(text)
-    if app.providers.is_name(cfg, word) {
+    if name.is_empty() && word == "ai-gateway" {
+        text = text[word.len()..].trim()
+        word = first_word(text)
+    } else if app.providers.is_name(cfg, word) {
         name = word
         text = text[name.len()..].trim()
         word = first_word(text)

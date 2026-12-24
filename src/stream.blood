@@ -26,6 +26,7 @@ pub struct Decoder {
     priv used: Option<app.types.Usage> = .None
     /// Not the gateway: thoughts and tool calls may stand inside the text.
     pub loose: bool = false
+    pub responses: bool = false
     priv part: Part = .Start
     priv held: str = ""
 }
@@ -119,7 +120,8 @@ priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     if !d.has_data { return }
     let moved: std.bytes.Bytes = std.mem.replace(mut d.data, std.bytes.Bytes.new())
     let payload: [u8] = moved.view_of()
-    if is_done(payload) {
+    if d.responses { app.responses.event(std.text.from_utf8_lossy(payload), mut out) }
+    else if is_done(payload) {
         // The gateway always says why a reply ended, other servers may not.
         if d.loose && !d.finished {
             d.finished = true

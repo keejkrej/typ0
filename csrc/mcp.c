@@ -176,7 +176,7 @@ int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
         for (char **e = environ; *e; e++) {
             size_t n = strcspn(*e, "=");
             char *p = envs;
-            while (p < dir - 1 && (strncmp(p, *e, n) != 0 || p[n] != '=')) p += strlen(p) + 1;
+            while (p < dir - 1 && (strncmp(p, *e, n) != 0 || (p[n] != '=' && p[n] != 0))) p += strlen(p) + 1;
             if (p >= dir - 1) *k++ = *e;
         }
         for (char *p = envs; p < dir - 1; p += strlen(p) + 1)

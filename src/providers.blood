@@ -12,7 +12,10 @@ priv const KEYS: [str; 8] = ["", "", "", "", "OPENROUTER_API_KEY", "GROQ_API_KEY
 priv const SHARED: u64 = 6
 priv const LOCAL: u64 = 4
 
+priv fn subscription(name: str) -> bool { name == "codex" || name == "claude-agent" }
+
 pub struct Route {
+    pub client: bool = false
     /// "" is the gateway.
     pub name: str = ""
     /// The id as the server knows it.
@@ -55,10 +58,10 @@ priv fn known_index(name: str) -> u64 {
 pub fn name_of(c: app.config.Config, id: str) -> str {
     let at = id.find("/") ?? return ""
     let name: str = id[0..at].clone()
-    if known_index(name) < SHARED || (!c.providers.is_empty() && app.json.is_object(app.json.raw_at(c.providers, name))) { name } else { "" }
+    if subscription(name) || known_index(name) < SHARED || (!c.providers.is_empty() && app.json.is_object(app.json.raw_at(c.providers, name))) { name } else { "" }
 }
 
-/// Every provider worth asking for models: those of the config file, the local servers, and the known ones with a key.
+/// Every provider worth asking for models: configured servers, the active local server and providers with keys.
 pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let bytes: [u8] = c.providers
@@ -69,7 +72,7 @@ pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
         if app.json.string_span(bytes, f.key_start, f.key_end) is .Some(name) { out.push(name) }
     }
     for i in 0..SHARED {
-        let usable = i < LOCAL || std.sys.Env.var_non_empty(KEYS[i]) is .Some(_)
+        let usable = if i < LOCAL { c.model.starts_with("${NAMES[i]}/") } else { std.sys.Env.var_non_empty(KEYS[i]) is .Some(_) }
         if usable && !out.contains(NAMES[i]) { out.push(NAMES[i].clone()) }
     }
     out
@@ -106,6 +109,19 @@ pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
         return Route { model: id.clone(), base: c.base.clone(), key: c.key.clone(), problem: problem }
     }
     let r = Route { model: id[name.len() + 1..].clone() }
+    if subscription(name) && !app.json.is_object(app.json.raw_at(c.providers, name)) {
+        r.name = name
+        r.context = 100000
+        if r.name == "codex" {
+            r.base = "https://chatgpt.com/backend-api/codex"
+            if r.model == "default" { r.model = "gpt-6.2-sol" }
+        }
+        r.client = true
+        if r.model.is_empty() || r.model.starts_with("-") || app.request.has_line_break(r.model) {
+            r.problem = "Choose a model after the provider slash."
+        }
+        return r
+    }
     let at = known_index(name)
     let entry = app.json.raw_at(c.providers, name)
     let base = app.json.text_at(entry, "base_url") ?? (if at < BASES.len() { BASES[at].clone() } else { "" })

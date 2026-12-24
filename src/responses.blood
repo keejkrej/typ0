@@ -1,0 +1,90 @@
+/// Codex uses the Responses API with stateless input and flat tool definitions.
+namespace app.responses
+
+pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Options) {
+    let instructions = ""
+    out.push_str("{\"store\":false,\"stream\":true,\"model\":")
+    app.json.quote(mut out, o.model)
+    out.push_str(",\"input\":[")
+    let comma = false
+    for m in msgs {
+        if m.role == .System { instructions.push(m.text); instructions.push("\n"); continue }
+        if !m.text.is_empty() || m.calls.len() == 0 {
+            if comma { out.push_byte(',') }
+            comma = true
+            if m.role == .Tool {
+                out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                app.json.quote(mut out, m.call_id)
+                out.push_str(",\"output\":")
+            } else {
+                let role = if m.role == .User { "user" } else { "assistant" }
+                out.push_str("{\"role\":\"$role\",\"content\":")
+            }
+            app.json.quote(mut out, m.text)
+            out.push_byte('}')
+        }
+        for call in m.calls {
+            if comma { out.push_byte(',') }
+            comma = true
+            out.push_str("{\"type\":\"function_call\",\"call_id\":")
+            app.json.quote(mut out, call.id)
+            out.push_str(",\"name\":")
+            app.json.quote(mut out, call.name)
+            out.push_str(",\"arguments\":")
+            app.json.quote(mut out, call.args)
+            out.push_byte('}')
+        }
+    }
+    out.push_str("],\"instructions\":")
+    app.json.quote(mut out, instructions)
+    if !o.effort.is_empty() {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        app.json.quote(mut out, o.effort)
+        out.push_byte('}')
+    }
+    out.push_str(",\"tools\":[")
+    comma = false
+    for span in app.json.array_items(o.tools, 0, o.tools.len()) ?? [] {
+        let f = app.json.raw_at(o.tools[span.0..span.1].clone(), "function")
+        if f.len() < 3 { continue }
+        if comma { out.push_byte(',') }
+        comma = true
+        out.push_str("{\"type\":\"function\",")
+        out.push_str_range(f, 1, f.len() - 1)
+    }
+    out.push_str("]}")
+}
+
+/// Only completed tool items may reach the approval loop.
+pub fn event(raw: str, mut out: Vec<app.types.StreamEvent>) {
+    let kind = app.json.text_at(raw, "type") ?? ""
+    if kind == "response.output_text.delta" {
+        out.push(.Text(app.json.text_at(raw, "delta") ?? ""))
+    } else if kind == "response.reasoning_summary_text.delta" {
+        out.push(.Reasoning(app.json.text_at(raw, "delta") ?? ""))
+    } else if kind == "response.output_item.done" {
+        let item = app.json.raw_at(raw, "item")
+        if (app.json.text_at(item, "type") ?? "") != "function_call" { return }
+        let index = app.json.num_at(raw, "output_index") ?? 0
+        let name = app.json.text_at(item, "name") ?? ""
+        let args = app.json.text_at(item, "arguments") ?? ""
+        let id = app.json.text_at(item, "call_id") ?? ""
+        if name.is_empty() || id.is_empty() || !app.json.is_object(args) {
+            out.push(.Failed("Invalid function call"))
+            return
+        }
+        out.push(.CallStart { index: index, id: id, name: name })
+        out.push(.CallArgs { index: index, part: args })
+    } else if kind == "response.completed" || kind == "response.incomplete" {
+        let usage = app.json.raw_at(app.json.raw_at(raw, "response"), "usage")
+        out.push(.Used(app.types.Usage {
+            input: app.json.num_at(usage, "input_tokens") ?? 0,
+            output: app.json.num_at(usage, "output_tokens") ?? 0,
+            cached: app.json.num_at(app.json.raw_at(usage, "input_tokens_details"), "cached_tokens") ?? 0,
+        }))
+        out.push(.Finish(if kind == "response.completed" { "stop" } else { "length" }))
+    } else if kind == "response.failed" || kind == "error" {
+        let err = app.json.raw_at(app.json.raw_at(raw, "response"), "error")
+        out.push(.Failed(app.json.text_at(err, "message") ?? (app.json.text_at(raw, "message") ?? "Provider request failed")))
+    }
+}

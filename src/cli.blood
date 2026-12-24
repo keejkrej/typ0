@@ -50,6 +50,8 @@ priv const HELP: str = r#"usage:
   race <prompt>           several tries at once in copies, the first that passes a check wins
   commit                  commit what is staged with a message in the style of the history
   pr [context]            push this branch and create its pull request after a yes
+  login codex             sign in with ChatGPT
+  login claude-agent      sign in with the Claude Agent SDK
   login [key]             save the gateway API key
   models                  list available models
   sessions                list saved sessions

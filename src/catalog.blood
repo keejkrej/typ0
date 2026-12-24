@@ -1,6 +1,8 @@
 /// Loads the model lists of the gateway and of the providers, side by side.
 namespace app.catalog
 
+/// Codex filters the catalog by client compatibility. typ0's release number is unrelated.
+priv const CODEX_CLIENT_VERSION: str = "0.180.0"
 priv const MAX_BYTES: u64 = 4_194_304
 priv const SLOW_MS: u64 = 15_000
 /// A local server answers at once or is not there.
@@ -13,6 +15,7 @@ pub struct Source {
     deadline: u64
     /// Asks for the context that Ollama gave to its running models.
     running: bool = false
+    sdk: bool = false
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -35,13 +38,127 @@ pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, 
 }
 
 /// Asks every server: again when it is local, because its models come and go.
-pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
     c.failed.clear()
+    subscriptions(mut c, cfg)
     for name in app.providers.names(cfg) {
         let r = app.providers.route(cfg, "$name/")
         ask(mut c, r)
     }
-    ask(mut c, app.providers.Route { base: cfg.base.clone(), key: cfg.key.clone() })
+    if !cfg.key.is_empty() || cfg.base != app.config.GATEWAY {
+        ask(mut c, app.providers.Route { base: cfg.base.clone(), key: cfg.key.clone() })
+    }
+}
+
+/// Always offer the local aliases, even offline or before the first login.
+/// An explicit provider with the same name owns its own list.
+priv fn subscriptions(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    let codex = app.providers.route(cfg, "codex/default")
+    if codex.client {
+        add_subscription(mut c, "codex/default", codex.context)
+        let pending = false
+        for s in c.sources { if s.name == "codex" { pending = true } }
+        if !pending && app.oauth.cached(mut codex) {
+            open(mut c, codex, "${codex.base}/models?client_version=$CODEX_CLIENT_VERSION", false)
+        }
+    }
+    let claude = app.providers.route(cfg, "claude-agent/default")
+    if claude.client && !c.loaded.contains(claude.name) {
+        for alias in ["default", "sonnet", "opus", "haiku"] {
+            add_subscription(mut c, "claude-agent/$alias", claude.context)
+        }
+        for s in c.sources { if s.sdk { return } }
+        if !(std.sys.Fs.exists(app.home.path("sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs")) ?? false) { return }
+        let h = app.subscription.spawn(true)
+        if h >= 0 {
+            app.sys.C.mcp_watch(1)
+            c.sources.push(Source { name: claude.name.clone(), base: "", handle: h, sdk: true, deadline: app.sys.C.now_ms() + SLOW_MS })
+        }
+    }
+}
+
+priv fn add_subscription(mut c: Catalog, id: str, context: u64) {
+    if c.has(id) { return }
+    c.models.push(app.types.Model {
+        id: id.clone(), context: context, max_output: 0, price_in: 0, price_out: 0,
+        subscription: true, reasoning: true, vision: false, files: false,
+    })
+}
+
+/// Keep the SDK value as the selection so aliases follow future releases.
+priv fn take_claude(mut c: Catalog, body: [u8]) {
+    let raw = std.text.from_utf8_lossy(body)
+    let fresh = Catalog {}
+    for span in app.json.array_items(raw, 0, raw.len()) ?? [] {
+        let item = raw[span.0..span.1].clone()
+        let value = app.json.text_at(item, "value") ?? continue
+        let id = "claude-agent/$value"
+        if value.is_empty() || app.picker.clean(value) != value || fresh.has(id) { continue }
+        add_subscription(mut fresh, id, 100000)
+        let i = fresh.models.len() - 1
+        fresh.models[i].label = app.picker.clean(app.json.text_at(item, "label") ?? "")
+    }
+    if fresh.models.is_empty() { return }
+    for m in move std.mem.take(mut c.models) {
+        if !m.subscription || !m.id.starts_with("claude-agent/") { fresh.models.push(m) }
+    }
+    c.models = move fresh.models
+    c.loaded.push("claude-agent")
+}
+
+/// Keep distinct variants (e.g. Astra and Sol) while comparing versions numerically.
+/// Unknown naming schemes stay visible.
+priv struct Version {
+    id: str
+    family: str
+    major: u64 = 0
+    minor: u64 = 0
+}
+
+priv fn version(slug: str) -> Version {
+    let v = Version { id: "codex/$slug", family: slug.clone() }
+    if !slug.starts_with("gpt-") || slug.len() <= 4 { return v }
+    let end = slug.find_from("-", 4) ?? slug.len()
+    let number = slug[4..end].clone()
+    let dot = number.find(".") ?? number.len()
+    let major = std.text.parse_u64(number[0..dot].clone()) ?? return v
+    let minor = if dot < number.len() { std.text.parse_u64(number[dot + 1..].clone()) ?? return v } else { 0 }
+    v.major = major
+    v.minor = minor
+    v.family = "gpt${slug[end..]}"
+    v
+}
+
+priv fn take_codex(mut c: Catalog, body: [u8]) {
+    let raw = app.json.raw_at(std.text.from_utf8_lossy(body), "models")
+    let latest: Vec<Version> = []
+    for span in app.json.array_items(raw, 0, raw.len()) ?? [] {
+        let item = raw[span.0..span.1].clone()
+        if (app.json.text_at(item, "visibility") ?? "") != "list" || !(app.json.bool_at(item, "supported_in_api") ?? false) { continue }
+        let slug = app.json.text_at(item, "slug") ?? continue
+        if slug.is_empty() || app.picker.clean(slug) != slug { continue }
+        let next = version(slug)
+        let found = false
+        for old in mut latest {
+            if old.family != next.family { continue }
+            found = true
+            if next.major > old.major || (next.major == old.major && next.minor > old.minor) {
+                old.id = next.id.clone()
+                old.major = next.major
+                old.minor = next.minor
+            }
+            break
+        }
+        if !found { latest.push(next) }
+    }
+    // A failed refresh leaves the previous list in place.
+    if latest.is_empty() { return }
+    let keep: Vec<app.types.Model> = []
+    for m in move std.mem.take(mut c.models) {
+        if !m.subscription || !m.id.starts_with("codex/") || m.id == "codex/default" { keep.push(m) }
+    }
+    c.models = keep
+    for model in latest { add_subscription(mut c, model.id, 100000) }
 }
 
 /// Asks Ollama how much context the running model has: it cuts what does not fit without a word.
@@ -51,7 +168,7 @@ pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.s
 }
 
 priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
-    if c.loaded.contains(r.name) || (!r.problem.is_empty() && !r.name.is_empty()) { return }
+    if r.client || !r.problem.is_empty() || r.base.is_empty() || c.loaded.contains(r.name) { return }
     for s in c.sources { if s.name == r.name { return } }
     // Only its own list tells the context of LM Studio's models.
     let path = if r.name == "lmstudio" && r.base.ends_with("/v1") { "${r.base[0..r.base.len() - 3]}/api/v0/models" } else { "${r.base}/models" }
@@ -62,7 +179,7 @@ pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) nee
     let headers = "Accept: application/json\n${r.headers}"
     if !r.key.is_empty() { headers.push("Authorization: Bearer ${app.login.visible(r.key)}\n") }
     let body = std.bytes.Bytes.new()
-    let handle = app.sys.C.net_open(url, headers, body)
+    let handle = if r.client && r.key.is_empty() { -1 } else { app.sys.C.net_open(url, headers, body) }
     let wait = if is_local(r.base) { LOCAL_MS } else { SLOW_MS }
     c.sources.push(Source {
         name: r.name.clone(), base: r.base.clone(), handle: handle, running: running,
@@ -83,8 +200,12 @@ pub fn Catalog.poll(mut c: Catalog, cfg: app.config.Config) -> bool needs { app.
             continue
         }
         let s = c.sources.swap_remove(i) ?? return changed
-        app.sys.C.net_close(s.handle)
+        close_source(s)
         changed = true
+        if s.sdk {
+            if ok { take_claude(mut c, s.body.view_of()) }
+            continue
+        }
         if s.running { take_context(mut c, s) } else { take_models(mut c, cfg, s, ok) }
     }
     changed
@@ -101,8 +222,15 @@ pub fn Catalog.timeout_ms(c: Catalog) -> i64 needs { app.sys.C } {
     best
 }
 
+priv fn close_source(s: Source) needs { app.sys.C } {
+    if s.sdk {
+        app.sys.C.mcp_watch(-1)
+        app.sys.C.mcp_close(s.handle)
+    } else { app.sys.C.net_close(s.handle) }
+}
+
 pub fn Catalog.stop(mut c: Catalog) needs { app.sys.C } {
-    for s in c.sources { app.sys.C.net_close(s.handle) }
+    for s in c.sources { close_source(s) }
     c.sources.clear()
 }
 
@@ -118,12 +246,12 @@ pub fn Catalog.context_of(c: Catalog, id: str) -> u64 {
 
 /// None while the answer is on its way, then whether it is a good one.
 pub fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
-    let status = app.sys.C.net_status(s.handle)
+    let status = if s.sdk { 200 } else { app.sys.C.net_status(s.handle) }
     if status != 0 && status != 200 { return .Some(false) }
     let buf: [u8; 8192] = [0; 8192]
     while status == 200 {
-        let n = app.sys.C.net_read(s.handle, mut buf)
-        if n < 0 { return .Some(app.sys.C.net_status(s.handle) == 200) }
+        let n = if s.sdk { app.sys.C.mcp_read(s.handle, mut buf) } else { app.sys.C.net_read(s.handle, mut buf) }
+        if n < 0 { return .Some(s.sdk || app.sys.C.net_status(s.handle) == 200) }
         if n == 0 { break }
         if s.body.len() < MAX_BYTES { s.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
     }
@@ -131,6 +259,10 @@ pub fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
 }
 
 priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool) {
+    if s.name == "codex" && !app.json.is_object(app.json.raw_at(cfg.providers, s.name)) {
+        if ok { take_codex(mut c, s.body.view_of()) }
+        return
+    }
     if !ok {
         if s.name.is_empty() || !app.json.raw_at(cfg.providers, s.name).is_empty() { c.failed.push(s.name.clone()) }
         if s.name.is_empty() { return }

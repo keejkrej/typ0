@@ -15,6 +15,7 @@ pub struct Menu {
     pub moved: bool = false
     /// The items are the matches already.
     pub given: bool = false
+    pub models: bool = false
 }
 
 /// Indexes into `items` that match `filter`, best first.
@@ -22,8 +23,17 @@ pub fn Menu.matches(m: Menu) -> Vec<u64> {
     if m.given { return [i for i in 0..m.items.len()] }
     let hits: Vec<app.search.Hit> = []
     let low = std.text.ascii_lower_str(m.filter)
+    // An exact subscription provider search should not mix in metered gateway models.
+    let prefix = if m.models && !low.is_empty() { "$low/" } else { "" }
+    if low == "codex" || low == "claude-agent" {
+        if m.models {
+            let scoped = [i for i in 0..m.items.len() if m.items[i].name.starts_with(prefix)]
+            if !scoped.is_empty() { return scoped }
+        }
+    }
     for i in 0..m.items.len() {
-        app.search.keep_best(mut hits, app.search.Hit { at: i, score: app.search.score(m.items[i].name, low) }, m.items.len())
+        let score = if !prefix.is_empty() && m.items[i].name.starts_with(prefix) { 2000 } else { app.search.score(m.items[i].name, low) }
+        app.search.keep_best(mut hits, app.search.Hit { at: i, score: score }, m.items.len())
     }
     // Letters that only stand in the right order count when nothing else does.
     [h.at for h in hits if h.score >= app.search.WHOLE || hits[0].score < app.search.WHOLE]
@@ -71,7 +81,7 @@ pub fn Menu.select(mut m: Menu, value: str) {
 
 /// Another list: the selection stays where the user put it, or is on `value`.
 pub fn Menu.refill(mut m: Menu, move items: Vec<Item>, value: str) {
-    let was = if m.moved && m.selected() is .Some(item) { item.value } else { value.clone() }
+    let was = if (m.moved || (m.models && !m.filter.is_empty())) && m.selected() is .Some(item) { item.value } else { value.clone() }
     m.items = items
     m.select(was)
 }

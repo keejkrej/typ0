@@ -685,6 +685,7 @@ priv fn app_show_menu(mut ui: App, title: str, move items: Vec<app.menu.Item>, h
     let cap = std.num.max(1u64, ui.scr.rows.saturating_sub(6))
     ui.menu = app.menu.Menu {
         title: title.clone(),
+        models: kind == MENU_MODELS,
         items: move items,
         rows: if rows > cap { cap } else { rows },
     }
@@ -806,12 +807,13 @@ priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
     let items: Vec<app.menu.Item> = []
     let id = ui.a.cfg.model
     // Not every server has a list.
-    if !ui.catalog.has(id) { items.push(app.menu.Item { name: id.clone(), about: "in use", tail: "", value: id.clone() }) }
+    if !ui.catalog.has(id) && (!ui.a.cfg.key.is_empty() || ui.a.cfg.base != app.config.GATEWAY ||
+        !app.providers.name_of(ui.a.cfg, id).is_empty()) { items.push(app.menu.Item { name: id.clone(), about: "in use", tail: "", value: id.clone() }) }
     for m in ui.catalog.models {
         items.push(app.menu.Item {
-            name: m.id.clone(),
+            name: if m.label.is_empty() { m.id.clone() } else { "${m.id}  ·  ${m.label}" },
             about: if m.context == 0 { "" } else { "${app.models.tokens_text(m.context)} context" },
-            tail: app.models.prices(m),
+            tail: if m.subscription { "subscription" } else { app.models.prices(m) },
             value: m.id.clone(),
         })
     }
@@ -824,7 +826,7 @@ priv fn app_open_models_menu(mut ui: App) {
     if ui.want_model.is_empty() { ui.menu.select(ui.a.cfg.model) } else { ui.menu.set_filter(std.mem.take(mut ui.want_model)) }
 }
 
-priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Env } {
+priv fn app_ask_models(mut ui: App) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
     ui.catalog.start_all(ui.a.cfg)
     if ui.catalog.models.is_empty() {
         ui.want_models = true
@@ -1638,6 +1640,8 @@ priv fn app_use_key(mut ui: App, name: str, key: str, move v: app.login.Verdict,
     app_notice_block(mut ui, v.text, !v.good)
     if !keep { return }
     if name.is_empty() { ui.a.cfg.key = key.clone() } else { ui.a.cfg.providers = app.config.load().providers }
+    ui.catalog.stop()
+    ui.catalog = app.catalog.Catalog {}
     // By now the question may be closed, about another provider, or have the start of another key in it.
     let held = ui.held
     if ui.login {
@@ -1757,6 +1761,10 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
 
 @inline(never)
 priv fn app_cmd_login(mut ui: App, name: str, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if name.is_empty() && (rest == "codex" || rest == "claude-agent") {
+        app_notice_block(mut ui, "In your shell, run typ0 login $rest", false)
+        return
+    }
     let .Some((name, key)) = app.login.read(ui.a.cfg, name, rest) else {
         app_notice_block(mut ui, app.login.NOBODY, true)
         ui.secret.set("")
@@ -1835,6 +1843,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let done = (rest.is_empty() || app.providers.is_name(ui.a.cfg, rest)) && app.config.save_key(rest, "")
             app_notice_block(mut ui, if done { "Signed out" } else { "Could not clear the API key" }, !done)
             ui.a.cfg.providers = app.config.load().providers
+            ui.catalog.stop()
+            ui.catalog = app.catalog.Catalog {}
         }
         .Status => { app_cmd_status(mut ui) }
         .Diff => {
@@ -2182,8 +2192,8 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     if !ui.warmed && !(k is .Ctrl(_)) {
         // libcurl costs 9 MB: load it and connect while the user types, not at start.
         ui.warmed = true
-        let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
-        app.sys.C.net_warm("$base/models")
+        let route = app.providers.route(ui.a.cfg, ui.a.cfg.model)
+        if !route.client && route.problem.is_empty() { app.sys.C.net_warm("${route.base}/models") }
         ui.catalog.start(ui.a.cfg)
     }
     // A panel that came while the details covered it shows only when this key closes them.
@@ -2681,7 +2691,7 @@ priv fn app_tell(mut ui: App) {
 }
 
 @inline(never)
-priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
+priv fn app_turn_end(mut ui: App, now: u64) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
@@ -2859,7 +2869,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
             ui.paint_dirty = true
         }
-        if ui.a.cfg.key.is_empty() && !args.pick { let _ = app_ready(mut ui) }
     }
     while !ui.quit {
         ui.out.clear()

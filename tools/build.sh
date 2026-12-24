@@ -47,13 +47,13 @@ else
 
     # The C files go through the optimizer together with Blood's code, all but the assembly of bind.c.
     "$cc" -std=c11 -O2 -D_GNU_SOURCE tools/shrink2.c -o "$work/shrink2"
-    for file in term net proc fence mcp search fleet files std; do
+    for file in term net oauth proc fence mcp search fleet files std; do
         "$llvm/clang" "${target[@]}" -std=c23 -Oz -Icsrc -fno-stack-protector -fno-asynchronous-unwind-tables \
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
     blood build --emit ir -o "$work/ir" >/dev/null
-    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
+    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,oauth,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
     "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion -inline-threshold=0 \

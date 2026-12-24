@@ -23,6 +23,8 @@ priv fn run(move args: app.cli.Args) -> u8 needs { app.sys.C, std.sys.Fs, std.sy
         .Fleet => app.fleet.run(args, app.config.load(), cwd())
         .Acp => app.acp.run(args, app.config.load())
         .Login => {
+            if args.prompt == "codex" { return app.oauth.login() }
+            if args.prompt == "claude-agent" { return app.subscription.login() }
             let cfg = app.config.load()
             let .Some((name, key)) = app.login.read(cfg, "", args.prompt) else {
                 std.sys.Stdio.eprintln("$NAME: ${app.login.NOBODY}")
@@ -51,7 +53,7 @@ priv fn cwd() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 @inline(never)
-priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys.Stdio, std.sys.Env } {
+priv fn app_list_models(cfg: app.config.Config) -> u8 needs { std.sys.Fs, app.sys.C, std.sys.Stdio, std.sys.Env } {
     let catalog = app.catalog.Catalog {}
     catalog.start_all(cfg)
     while catalog.busy() {

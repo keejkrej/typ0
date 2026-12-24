@@ -2,7 +2,7 @@
 namespace app.config
 
 pub struct Config {
-    pub model: str = "anthropic/claude-sonnet-5.6"
+    pub model: str = ""
     pub effort: str = ""
     pub mode: app.types.Mode = .Auto
     pub base: str = GATEWAY
@@ -35,6 +35,13 @@ priv fn file_config() -> Config needs { std.sys.Fs, std.sys.Env } {
 pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
     let cfg = file_config()
     apply_env(mut cfg)
+    if cfg.model.is_empty() {
+        cfg.model = if cfg.base == GATEWAY && cfg.key.is_empty() &&
+            (std.sys.Fs.exists(app.home.path("codex.json")) ?? false) &&
+            !app.json.is_object(app.json.raw_at(cfg.providers, "codex")) {
+            "codex/default"
+        } else { "anthropic/claude-sonnet-5.6" }
+    }
     cfg
 }
 
@@ -97,7 +104,7 @@ priv fn config_path() -> Option<str> needs { std.sys.Env } {
 }
 
 @overflow(wrap)
-priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     let text: str = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .None,
         std.Malformed { .. } => return .None,

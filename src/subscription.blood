@@ -1,0 +1,202 @@
+/// Claude Agent SDK transport. The SDK stays alive while typ0 approves and runs a tool.
+namespace app.subscription
+
+pub const HINT: str = "Install the Claude Agent SDK under ~/.typ0/sdk and run typ0 login claude-agent."
+
+pub fn login() -> u8 needs { app.sys.C } {
+    let cmd = r#"
+cd "$HOME/.typ0/sdk" || { echo "Install the Claude Agent SDK in ~/.typ0/sdk first." >&2; exit 1; }
+unset NODE_PATH NODE_OPTIONS ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
+PATH="$PWD/node_modules/.bin:$PATH"
+node -e '
+const runtime = "@anthropic-ai/claude-agent-sdk-" + process.platform + "-" + process.arch
+const child = require("node:child_process").spawnSync(require.resolve(runtime + "/claude"),
+    ["auth", "login", "--claudeai"], {stdio:"inherit"})
+process.exit(child.status ?? 1)
+'
+"#
+    if app.sys.C.term_run("$cmd\0") == 0 { 0 } else { 1 }
+}
+
+/// The bridge sends SSE to the same decoder as Codex. Its MCP handlers only relay
+/// calls. The tool result arrives on stdin after typ0 has applied its permissions.
+priv const BRIDGE: str = r#"
+import {createInterface} from "node:readline"
+import {createRequire} from "node:module"
+import {homedir} from "node:os"
+import {join} from "node:path"
+import {pathToFileURL} from "node:url"
+import {randomUUID} from "node:crypto"
+
+const root = join(homedir(), ".typ0", "sdk", "node_modules")
+const sdk = join(root, "@anthropic-ai", "claude-agent-sdk", "sdk.mjs")
+const {query} = await import(pathToFileURL(sdk))
+if (process.argv[1] === "models") {
+    // Initialize without submitting a prompt or starting a billable turn.
+    const session = query({
+        prompt:(async function*(){ await new Promise(() => {}) })(),
+        options:{tools:[], settingSources:[], strictMcpConfig:true, persistSession:false,
+            settings:{disableAllHooks:true, forceLoginMethod:"claudeai"}}
+    })
+    try {
+        const models = await session.supportedModels()
+        const labels = new Map(models.filter(m => m.value !== "default" && m.resolvedModel)
+            .map(m => [m.resolvedModel, m.displayName]))
+        // The SDK's moving aliases identify the current versions for this account.
+        const current = new Map()
+        const family = id => /^claude-([a-z]+)-([0-9]+)(?:-([0-9]{1,2})(?:-|$))?/.exec(id)
+        for (const m of models) {
+            if (m.value === "default") continue
+            const match = family(m.resolvedModel || m.value)
+            if (!match) continue
+            const [, key, major, minor] = match
+            const version = Number(major) * 100 + Number(minor || 0)
+            const alias = m.value === key
+            const old = current.get(key)
+            if (!old || alias || (!old.alias && version > old.version))
+                current.set(key, {model:m, alias, version})
+        }
+        const rows = models.filter(m => {
+            const match = family(m.resolvedModel || m.value)
+            return m.value === "default" || !match || current.get(match[1])?.model === m
+        }).map(({value, resolvedModel, displayName}) => ({
+            value, label:value === "default" ? labels.get(resolvedModel) || resolvedModel || displayName : displayName
+        }))
+        await new Promise(resolve => process.stdout.write(JSON.stringify(rows), resolve))
+    } finally { session.close() }
+    process.exit(0)
+}
+const load = createRequire(sdk)
+const {Server} = load("@modelcontextprotocol/sdk/server/index.js")
+const {ListToolsRequestSchema, CallToolRequestSchema} = load("@modelcontextprotocol/sdk/types.js")
+const lines = createInterface({input:process.stdin, crlfDelay:Infinity})[Symbol.asyncIterator]()
+async function next() {
+    const {value, done} = await lines.next()
+    if (done) throw Error("closed")
+    return JSON.parse(value)
+}
+function emit(type, data) {
+    process.stdout.write("data: " + JSON.stringify({type, ...data}) + "\n\n")
+}
+const req = await next()
+const tools = (req.tools || []).map(({function:f}) => ({
+    name:f.name, description:f.description, inputSchema:f.parameters,
+    annotations:{readOnlyHint:false}, _meta:{"anthropic/alwaysLoad":true}
+}))
+const server = new Server({name:"typ0",version:"1"}, {capabilities:{tools:{}}})
+server.setRequestHandler(ListToolsRequestSchema, async () => ({tools}))
+let serial = Promise.resolve()
+server.setRequestHandler(CallToolRequestSchema, ({params}) => {
+    const run = serial.then(async () => {
+        if (!tools.some(t => t.name === params.name)) throw Error("Unknown tool")
+        const id = "call_" + randomUUID()
+        emit("response.output_item.done", {output_index:0, item:{
+            type:"function_call", name:params.name, call_id:id, arguments:JSON.stringify(params.arguments || {})
+        }})
+        emit("response.completed", {})
+        const result = await next()
+        if (result.id !== id) throw Error("Unexpected result")
+        return {content:[{type:"text", text:result.text}]}
+    })
+    serial = run.catch(() => {})
+    return run
+})
+const history = req.messages.filter(m => m.role !== "system")
+const last = history.pop()
+const prompt = (history.length ? "Earlier conversation (JSON):\n" + JSON.stringify(history) + "\nCurrent message:\n" : "") +
+    (typeof last.content === "string" ? last.content : JSON.stringify(last))
+const options = {
+    model:req.model === "default" ? undefined : req.model,
+    effort:req.reasoning_effort,
+    systemPrompt:req.messages.filter(m => m.role === "system").map(m => m.content).join("\n"),
+    tools:[], skills:[], settingSources:[], strictMcpConfig:true, permissionMode:"dontAsk",
+    settings:{disableAllHooks:true, forceLoginMethod:"claudeai"},
+    allowedTools:["mcp__typ0__*"], mcpServers:{typ0:{type:"sdk",name:"typ0",instance:server}},
+    persistSession:false, includePartialMessages:true, verbatimPrompts:true,
+    env:{...process.env, ENABLE_TOOL_SEARCH:"false", DISABLE_AUTO_COMPACT:"1"}
+}
+let streamed = false
+for await (const msg of query({prompt, options})) {
+    if (msg.type === "stream_event" && msg.event.type === "content_block_delta") {
+        const d = msg.event.delta
+        if (d.type === "text_delta") {
+            streamed = true
+            emit("response.output_text.delta", {delta:d.text})
+        }
+        if (d.type === "thinking_delta") emit("response.reasoning_summary_text.delta", {delta:d.thinking})
+    }
+    if (msg.type === "result") {
+        if (msg.is_error || msg.subtype !== "success") {
+            emit("error", {message:"Claude Agent request failed. Check your subscription, model and usage limits."})
+            break
+        }
+        if (!streamed && msg.result) emit("response.output_text.delta", {delta:msg.result})
+        const usage = msg.usage || {}
+        const cached = usage.cache_read_input_tokens || 0
+        emit("response.completed", {response:{usage:{
+            input_tokens:(usage.input_tokens || 0) + cached + (usage.cache_creation_input_tokens || 0),
+            input_tokens_details:{cached_tokens:cached}, output_tokens:usage.output_tokens
+        }}})
+        break
+    }
+}
+"#
+
+pub struct Client {
+    pub handle: i32 = -1
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv deadline: u64 = 0
+}
+
+pub fn new() -> Client { Client {} }
+
+priv fn arg(mut b: std.bytes.Bytes, s: str) {
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+pub fn spawn(models: bool) -> i32 needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    let args = std.bytes.Bytes.new()
+    let env = std.bytes.Bytes.new()
+    let local = app.home.path("sdk/node_modules/.bin/node")
+    arg(mut args, if std.sys.Fs.exists(local) ?? false { local } else { "node" })
+    for s in ["--input-type=module", "-e", BRIDGE] { arg(mut args, s) }
+    for s in ["NODE_OPTIONS", "NODE_PATH", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE", "CLAUDECODE"] { arg(mut env, s) }
+    if models { arg(mut args, "models") }
+    app.sys.C.mcp_spawn(args.view_of(), env.view_of(), "/")
+}
+
+pub fn Client.start(mut c: Client, body: std.bytes.Bytes, msgs: [app.types.Msg]) -> str needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    c.deadline = app.sys.C.now_ms() + 300000
+    if c.handle >= 0 && msgs.len() > 0 && msgs[msgs.len() - 1].role == .Tool {
+        let last = msgs.len() - 1
+        c.input.push_str("{\"id\":")
+        app.json.quote(mut c.input, msgs[last].call_id)
+        c.input.push_str(",\"text\":")
+        app.json.quote(mut c.input, msgs[last].text)
+        c.input.push_str("}\n")
+        return ""
+    }
+    c.close()
+    c.handle = spawn(false)
+    if c.handle < 0 { return HINT.clone() }
+    c.input.push_bytes(body.view_of())
+    c.input.push_byte('\n')
+    ""
+}
+
+pub fn Client.close(mut c: Client) needs { app.sys.C } {
+    if c.handle >= 0 { app.sys.C.mcp_close(c.handle) }
+    c.handle = -1
+    c.input.clear()
+}
+
+pub fn Client.poll(mut c: Client, mut buf: [u8]) -> i64 needs { app.sys.C } {
+    if app.sys.C.now_ms() >= c.deadline { return -1 }
+    if c.input.len() > 0 {
+        let n = app.sys.C.mcp_write(c.handle, c.input.view_of())
+        if n < 0 { return -1 }
+        c.input.consume(n.to_u64())
+    }
+    app.sys.C.mcp_read(c.handle, mut buf)
+}

@@ -29,6 +29,8 @@ pub extern service C {
     fn pipe_write(data: [u8]) -> i64 = "sys_pipe_write";
     fn now_ms() -> u64 = "sys_now_ms";
     fn unix_ms() -> u64 = "sys_unix_ms";
+    fn oauth_begin(mut out: [u8]) -> i32 = "sys_oauth_begin";
+    fn oauth_callback(state: [u8], mut out: [u8]) -> i32 = "sys_oauth_callback";
     fn net_warm(url: [u8]) = "sys_net_warm";
     fn net_open(url: [u8], headers: [u8], body: [u8]) -> i32 = "sys_net_open";
     fn net_read(h: i32, mut out: [u8]) -> i64 = "sys_net_read";

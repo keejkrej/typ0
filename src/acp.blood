@@ -808,7 +808,7 @@ priv fn put_commands(mut c: Client, x: Session) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// The catalog comes with the first session: the editor shows it, and it says how large the contexts are.
-priv fn start_models(mut s: Server) needs { app.sys.C, std.sys.Env } {
+priv fn start_models(mut s: Server) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
     if s.models_asked { return }
     s.models_asked = true
     s.catalog.start_all(s.cfg)

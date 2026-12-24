@@ -86,6 +86,8 @@ pub struct ToolResult {
 }
 
 pub struct Model {
+    pub subscription: bool = false
+    pub label: str = ""
     pub id: str
     pub context: u64
     pub max_output: u64

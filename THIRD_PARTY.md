@@ -43,3 +43,7 @@ libcurl is not part of the file. typ0 loads the one of the system.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+## Subscription providers
+
+The Codex OAuth flow and Claude SDK integration follow the designs in OpenCode's [OpenAI provider](https://github.com/anomalyco/opencode/blob/6ee8f4a1e41f782874559b5161c33fecbb037901/packages/core/src/plugin/provider/openai.ts) and [Claude Agent provider](https://github.com/anomalyco/opencode/tree/6ee8f4a1e41f782874559b5161c33fecbb037901/packages/core/src/plugin/provider/claude-agent). The optional Claude integration loads the separately installed [Anthropic Agent SDK](https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk) and [MCP SDK](https://www.npmjs.com/package/@modelcontextprotocol/sdk).

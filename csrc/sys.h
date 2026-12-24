@@ -3,6 +3,8 @@
 #define SYS_H
 #include <stddef.h>
 #include <stdint.h>
+int32_t sys_oauth_begin(uint8_t *out, size_t cap);
+int32_t sys_oauth_callback(const uint8_t *state, size_t len, uint8_t *out, size_t cap);
 
 // ---- term.c: terminal and the one blocking wait of the program
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte

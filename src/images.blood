@@ -436,9 +436,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         p.body.clear()
         let route = app.providers.route(cfg, cfg.model)
         // A server that says nothing about the model gets the pictures; it can still refuse them.
-        eyes.vision = !route.name.is_empty()
+        eyes.vision = !route.client && !route.name.is_empty()
         p.provider = route.name.clone()
-        if route.problem.is_empty() { p.net = app.sys.C.net_open("${route.base}/models", "${app.request.headers(route.key)}${route.headers}", p.body) }
+        if !route.client && route.problem.is_empty() { p.net = app.sys.C.net_open("${route.base}/models", "${app.request.headers(route.key)}${route.headers}", p.body) }
         p.until = std.u64.saturating_add(now, NET_MS)
         if p.net >= 0 { return true }
     }

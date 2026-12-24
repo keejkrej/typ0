@@ -33,6 +33,7 @@ jobs:
         run: |
           cc -o build/smoke tools/ci/smoke.c
           build/smoke build/typ0
+          python3 tools/ci/subscriptions.py
           build/typ0 models > models.txt
           test -s models.txt
       - name: Smoke test on other distributions

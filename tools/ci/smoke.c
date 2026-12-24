@@ -357,6 +357,37 @@ static void interactive(void) {
     close_session(pid, fd);
 }
 
+static void signed_out(void) {
+    int fd;
+    pid_t pid = open_session("signed-out", "unset AI_GATEWAY_API_KEY TYP0_BASE_URL; ", &fd);
+    check(!strstr(seen, "Paste your API key"), "no automatic gateway prompt", seen);
+    type(fd, "/model\r");
+    check(shows(fd, "claude-agent/sonnet", 5), "the picker opens without a gateway key", seen);
+    check(!strstr(seen, "anthropic/claude-sonnet"), "no signed-out gateway model in the picker", seen);
+    type(fd, "\33");
+    usleep(300000);
+    type(fd, "/login ai-gateway\r");
+    check(shows(fd, "Paste your API key", 5), "explicit gateway login still prompts", seen);
+    type(fd, "\33");
+    close_session(pid, fd);
+}
+
+static void picker(void) {
+    int fd;
+    models = "{\"data\":[{\"id\":\"openai/gpt-5.3-codex\",\"type\":\"language\",\"tags\":[\"tool-use\"]}]}";
+    pid_t pid = open_session("picker", "", &fd);
+    type(fd, "/model\r");
+    check(shows(fd, "claude-agent/sonnet", 10), "the picker offers Claude Agent", seen);
+    type(fd, "sonnet\r");
+    check(shows(fd, "Model set to sonnet", 10), "Claude selected from the picker", seen);
+    type(fd, "/models\r");
+    check(shows(fd, "openai/gpt-5.3-codex", 10), "the gateway also offers a Codex model", seen);
+    type(fd, "codex\r");
+    check(shows(fd, "Model set to codex/default", 10), "Codex subscription outranks gateway names in the same session", seen);
+    close_session(pid, fd);
+    check(strstr(file("picker-home/.typ0/config.json"), "codex/default") != NULL, "the selection was saved", seen);
+}
+
 /* Terminals with the kitty protocol send a character as its number. */
 static void keys(void) {
     static const char *const KEYS[][2] = {{"\33[81u", "Q"}, {"\33[122u", "z"}, {"\33[233u", "é"}, {"\33[8364u", "€"}, {"\33[128512u", "😀"}};
@@ -924,7 +955,7 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
+    {"headless", headless}, {"interactive", interactive}, {"picker", picker}, {"signed-out", signed_out}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},

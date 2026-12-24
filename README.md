@@ -20,7 +20,7 @@ typ0       # start
 typ0 -c    # or pick up where you left off
 ```
 
-The first start asks for a key of the [Vercel AI Gateway](https://vercel.com/ai-gateway). Models on your own machine need none: `typ0 -m ollama/qwen3-coder`. Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
+Start typing or use `/model` to choose a model. The [Vercel AI Gateway](https://vercel.com/ai-gateway) catalog appears after `/login` or when a gateway key is set in the environment. With a saved Codex login and no configured model or gateway key, typ0 starts on `codex/default`. Local servers appear when configured or selected explicitly. They need no key by default, for example `typ0 -m ollama/qwen3-coder`. Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
 
 From the shell:
 
@@ -40,6 +40,31 @@ typ0 race -n 3 --check "npm test" "fix the login bug"
 # says what is wrong, and how to fix it
 typ0 doctor
 ```
+
+### Use a ChatGPT or Claude subscription
+
+**Codex** uses browser OAuth with PKCE and sends requests directly to the Codex Responses API. On Linux the login step needs libcrypto.so.3. Open the link printed by the first command on the machine running typ0. The callback listens on localhost port 1455 or 1457 for three minutes.
+
+```sh
+typ0 login codex
+typ0 -m codex/default
+```
+
+typ0 saves the tokens in `~/.typ0/codex.json` with owner-only permissions and refreshes them before expiry. Remove this file to forget the local login. `codex/default` selects `gpt-6.2-sol`. If your plan offers a different model, use `codex/<model-id>`.
+
+**Claude Agent** uses the Anthropic Agent SDK. Install the SDK once with Node.js 22 and npm. Its platform package includes the runtime used for Claude sign-in. A separate Claude Code installation is unnecessary.
+
+```sh
+npm install --prefix "$HOME/.typ0/sdk" --save-exact @anthropic-ai/claude-agent-sdk@0.3.358 @modelcontextprotocol/sdk@1.32.3
+typ0 login claude-agent
+typ0 -m claude-agent/sonnet
+```
+
+The SDK manages the Claude login. typ0 looks for Node in `~/.typ0/sdk/node_modules/.bin` and then on PATH. The SDK runs one query per turn with its own tools disabled. It calls typ0 tools through MCP and waits for their results, including any required approvals.
+
+Open `/model` or `/models`, type `codex` or `claude-agent` to filter, and press Enter to switch without losing the conversation. typ0 saves the selection. The picker and `typ0 models` include `codex/default` and the Claude Agent aliases `default`, `sonnet`, `opus` and `haiku` even before login. With a valid saved Codex token, typ0 also requests the models available to that account. An exact search for `codex` or `claude-agent` shows only that provider. Search for `openai/` to see gateway OpenAI models. The picker shows the newest visible Codex version per family. The Claude Agent SDK supplies version labels for its current aliases and any additional model families. Older releases stay out of the list, but you can select a supported version directly with `/model provider/model-id`. The picker uses the saved token without refreshing it. A Codex chat request refreshes an expired token.
+
+Both routes stream text, accept text input and use a conservative 100,000-token context estimate. You can still enter an ID directly, for example `/model claude-agent/sonnet`. An explicit provider entry in config.json takes precedence over either shortcut.
 
 ## What it does
 

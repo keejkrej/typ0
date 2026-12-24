@@ -30,6 +30,7 @@ pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
 /// "anthropic/claude-sonnet-5.6" -> "sonnet 5.6", as the status line shows it.
 @overflow(wrap)
 pub fn short_name(id: str) -> str {
+    if id == "codex/default" || id == "claude-agent/default" { return id.clone() }
     let n = id.len()
     let slash: u64 = 0
     let i: u64 = 0

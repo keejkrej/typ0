@@ -164,6 +164,7 @@ pub struct Agent {
     prep: app.images.Prep = app.images.Prep {}
     sent_model: str = ""
     net_h: i32 = -1
+    client: app.subscription.Client = app.subscription.new()
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
     /// READ_BUF bytes from the first read on; apart, so that an agent stays cheap to move.
@@ -535,6 +536,7 @@ pub fn Agent.task_rows(a: Agent, cols: u64) -> Vec<str> needs { app.sys.C } {
 
 /// How long `wait` may sleep: -1 when only an event can change anything.
 pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
+    if a.client.handle >= 0 && (a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting) { return 25 }
     let idle = a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.mcp_pos < 0 && a.task_pos < 0
     let asking = a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting
     if a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
@@ -610,6 +612,7 @@ priv fn agent_append_queued(mut a: Agent, mut out: Vec<Event>) {
 }
 
 priv fn agent_close_net(mut a: Agent) needs { app.sys.C } {
+    a.client.close()
     if a.net_h >= 0 {
         app.sys.C.net_close(a.net_h)
         a.net_h = -1
@@ -806,14 +809,28 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     else if !a.nudge.is_empty() { a.msgs.push(app.types.Msg { role: .User, text: a.nudge.clone() }) }
     // Gone when it is sent: with a long conversation it is the largest thing in memory.
     let body = std.bytes.Bytes.new()
-    app.request.body(mut body, a.msgs, opts)
+    let codex = a.route.client && a.route.name == "codex"
+    if codex { app.responses.body(mut body, a.msgs, opts) }
+    else { app.request.body(mut body, a.msgs, opts) }
     a.msgs.truncate(n)
     a.sd.loose = other
     a.offered = if other { opts.tools.clone() } else { "" }
+    a.sd.responses = a.route.client
+    if a.route.client && !codex {
+        // A summary or a queued user prompt must start with the full updated history.
+        if job != .Chat || !a.nudge.is_empty() { a.client.close() }
+        return a.client.start(body, a.msgs)
+    }
+    a.client.close()
+    if codex && !app.oauth.authorize(mut a.route) {
+        a.route.problem = app.oauth.HINT.clone()
+        return a.route.problem.clone()
+    }
     let headers = "${app.request.headers(a.route.key)}${a.route.headers}"
     // Both send the next step to the server that has this conversation in its cache.
     if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
-    let url = std.text.concat(a.route.base, "/chat/completions")
+    if codex && !a.session.is_empty() && !app.request.has_line_break(a.session) { headers.push("session_id: ${a.session}\n") }
+    let url = std.text.concat(a.route.base, if codex { "/responses" } else { "/chat/completions" })
     let h = app.sys.C.net_open(url, headers, body)
     if h < 0 { return "Network error" }
     a.net_h = h
@@ -1467,6 +1484,19 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         agent_reopen_job(mut a, mut out, job)
         return
     }
+    if a.client.handle >= 0 {
+        agent_need_buf(mut a)
+        loop {
+            let n = a.client.poll(mut a.buf)
+            if n < 0 { agent_fail_turn(mut a, mut out, app.subscription.HINT.clone()); return }
+            if n == 0 { return }
+            if a.phase == .Waiting { a.phase = .Streaming }
+            a.sd.feed(a.buf[0..n.to_u64()], mut a.decoded)
+            agent_process_events(mut a, mut out)
+            if !a.stream_fail.is_empty() { agent_fail_turn(mut a, mut out, a.stream_fail.clone()); return }
+            if !a.stream_finish.is_empty() { agent_reply_ended(mut a, mut out); return }
+        }
+    }
     if a.net_h < 0 {
         if !a.has_retry {
             agent_fail_turn(mut a, mut out, "Network error".clone())
@@ -1476,6 +1506,10 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let h = a.net_h
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
+    if status == 401 && a.route.client {
+        agent_fail_turn(mut a, mut out, app.oauth.HINT.clone())
+        return
+    }
     if status > 0 { a.reached = true }
     agent_need_buf(mut a)
     if job == .Window {
@@ -1527,7 +1561,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
 /// The connection has nothing more: a whole reply, or something to try again.
 priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let h = a.net_h
-    let lost = app.sys.C.net_status(h) < 0
+    let lost = h >= 0 && app.sys.C.net_status(h) < 0
     let why = if lost { agent_error_msg(mut a, h, "network error") } else { a.stream_fail.clone() }
     // A server of the user's own that does not answer is not running; waiting does not start it.
     let absent = lost && a.phase != .Streaming && a.route.name.len() > 0 && a.route.base.starts_with("http:")
@@ -1535,7 +1569,7 @@ priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
         why = "No answer from ${a.route.name} at ${a.route.base} ($why). Is it running?"
         if a.tries >= 2 { a.bad_replies = MAX_BAD }
     } else if lost { why = if a.reached { "Connection lost: $why" } else { "No answer from ${app.permit.url_host(a.route.base)}: $why" } }
-    agent_close_net(mut a)
+    if a.client.handle < 0 || a.calls.len() == 0 { agent_close_net(mut a) }
     if a.job == .Chat && a.stream_fail.is_empty() && (!a.stream_finish.is_empty() || a.stream_text.len() + a.stream_reason.len() > 0) {
         app.images.accepted(mut a.msgs)
     }
@@ -2248,6 +2282,7 @@ priv fn agent_size(a: Agent) -> u64 {
 }
 
 priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.context == 0 { a.context = app.providers.route(a.cfg, a.cfg.model).context }
     if !app.compact.needed(agent_size(a), a.context) {
         agent_begin_job(mut a, .Chat, .Idle)
     } else if a.context == 0 {

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 // argv and env are blocks of NUL-terminated entries.
-// env entries are KEY=VAL added to the inherited environment.
+// env entries are KEY=VAL to set a variable or KEY alone to unset it.
 int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
                       const uint8_t *env, size_t env_len,
                       const uint8_t *cwd, size_t cwd_len);

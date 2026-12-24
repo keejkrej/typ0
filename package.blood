@@ -7,7 +7,7 @@ Package {
     ffi: Ffi {
         symbols: ["sys_*"]
         common: Link {
-            c_sources: ["csrc/term.c", "csrc/net.c", "csrc/proc.c", "csrc/fence.c", "csrc/mcp.c", "csrc/search.c", "csrc/fleet.c", "csrc/files.c", "csrc/bind.c"]
+            c_sources: ["csrc/term.c", "csrc/net.c", "csrc/oauth.c", "csrc/proc.c", "csrc/fence.c", "csrc/mcp.c", "csrc/search.c", "csrc/fleet.c", "csrc/files.c", "csrc/bind.c"]
             include_dirs: ["csrc"]
             c_flags: ["-std=c11", "-Oz", "-Wall", "-Wextra"]
         }

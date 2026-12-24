@@ -1,0 +1,119 @@
+/// ChatGPT authorization code flow and rotating refresh tokens.
+namespace app.oauth
+
+priv const CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const FILE: str = "codex.json"
+pub const HINT: str = "Sign in with typ0 login codex."
+
+pub fn login() -> u8 needs { app.sys.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let bytes: [u8; 128] = [0; 128]
+    let port = app.sys.C.oauth_begin(mut bytes)
+    if port < 0 {
+        std.sys.Stdio.eprintln("Could not start PKCE login. Check ports 1455 and 1457 and libcrypto on Linux.")
+        return 1
+    }
+    let verifier = std.text.from_utf8_lossy(bytes[0..64])
+    let state = std.text.from_utf8_lossy(bytes[64..96])
+    let hash = std.bytes.Bytes.new()
+    app.images.push_base64(mut hash, bytes[96..128])
+    let challenge = (hash.into_str() ?? "").replace("+", "-").replace("/", "_").replace("=", "")
+    let redirect = "http%3A%2F%2Flocalhost%3A$port%2Fauth%2Fcallback"
+    std.sys.Stdio.eprintln("Open this URL in your browser:\nhttps://auth.openai.com/oauth/authorize?response_type=code&client_id=$CLIENT&redirect_uri=$redirect&scope=openid%20profile%20email%20offline_access&code_challenge=$challenge&code_challenge_method=S256&id_token_add_organizations=true&codex_cli_simplified_flow=true&state=$state&originator=typ0")
+    let buf: [u8; 8192] = [0; 8192]
+    let n = app.sys.C.oauth_callback(state, mut buf)
+    if n > 0 && !app.home.folder("").is_empty() {
+        let code = std.text.from_utf8_lossy(buf[0..n.to_u64()])
+        let form = "grant_type=authorization_code&code=$code&redirect_uri=$redirect&code_verifier=$verifier"
+        if !exchange(form, "").is_empty() {
+            std.sys.Stdio.eprintln("Signed in to Codex.")
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln("Codex sign-in failed or timed out.")
+    1
+}
+
+priv fn exchange(form: str, previous: str) -> str needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    let h = app.sys.C.net_open("https://auth.openai.com/oauth/token", "Content-Type: application/x-www-form-urlencoded\nAccept: application/json\n", "$form&client_id=$CLIENT")
+    if h < 0 { return "" }
+    let data = std.bytes.Bytes.new()
+    let buf: [u8; 8192] = [0; 8192]
+    let end = app.sys.C.now_ms() + 30000
+    let done = false
+    while app.sys.C.now_ms() < end && data.len() < 131072 {
+        let status = app.sys.C.net_status(h)
+        if status != 0 && status != 200 { break }
+        if status == 200 {
+            let n = app.sys.C.net_read(h, mut buf)
+            if n < 0 { done = true; break }
+            if n > 0 { data.push_bytes(buf[0..n.to_u64()]); continue }
+        }
+        let _ = app.sys.C.wait(25)
+    }
+    app.sys.C.net_close(h)
+    if !done { return "" }
+    let raw = data.into_str() ?? ""
+    let access = app.json.text_at(raw, "access_token") ?? return ""
+    let refresh = app.json.text_at(raw, "refresh_token") ?? (app.json.text_at(previous, "refresh_token") ?? "")
+    if access.is_empty() || refresh.is_empty() || app.request.has_line_break(access) { return "" }
+    let ttl = std.num.min(app.json.num_at(raw, "expires_in") ?? 3600, 31536000)
+    let expires = app.sys.C.unix_ms() + ttl * 1000
+    let account = claim(app.json.text_at(raw, "id_token") ?? "") ?? (claim(access) ?? (app.json.text_at(previous, "account") ?? ""))
+    let saved = "{\"access_token\":${app.json.quoted(access)},\"refresh_token\":${app.json.quoted(refresh)},\"expires\":$expires,\"account\":${app.json.quoted(account)}}"
+    if app.config.write_private(app.home.path(FILE), saved) { saved } else { "" }
+}
+
+/// The account is routing metadata only. The server authenticates the bearer token.
+priv fn claim(jwt: str) -> Option<str> {
+    let start = (jwt.find(".") ?? return .None) + 1
+    let end = jwt.find_from(".", start) ?? return .None
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let bytes = std.bytes.Bytes.new()
+    let bits: u64 = 0
+    let value: u64 = 0
+    for i in start..end {
+        let v = std.bytes.find_byte(alphabet, 0, 64, jwt.byte(i))
+        if v >= 64 { return .None }
+        value = (value & 255) << 6 | v
+        bits += 6
+        if bits >= 8 { bits -= 8; bytes.push_byte(((value >> bits) & 255).to_u8()) }
+    }
+    let body = bytes.into_str() ?? return .None
+    if app.json.text_at(body, "chatgpt_account_id") is .Some(id) { return .Some(id) }
+    if app.json.text_at(app.json.raw_at(body, "https://api.openai.com/auth"), "chatgpt_account_id") is .Some(id) { return .Some(id) }
+    let orgs = app.json.raw_at(body, "organizations")
+    for span in app.json.array_items(orgs, 0, orgs.len()) ?? [] {
+        return app.json.text_at(orgs[span.0..span.1].clone(), "id")
+    }
+    .None
+}
+
+pub fn authorize(mut r: app.providers.Route) -> bool needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    let .Some(lock) = app.home.lock(".codex.lock") else { return false }
+    let raw = app.config.read_file(app.home.path(FILE)) ?? ""
+    if (app.json.num_at(raw, "expires") ?? 0) <= app.sys.C.unix_ms() + 60000 {
+        let refresh = app.json.text_at(raw, "refresh_token") ?? ""
+        if !refresh.is_empty() {
+            let encoded = refresh.replace("%", "%25").replace("+", "%2B").replace("&", "%26").replace("=", "%3D")
+            raw = exchange("grant_type=refresh_token&refresh_token=$encoded", raw)
+        }
+    }
+    std.sys.Fs.close_quiet(move lock)
+    apply(mut r, raw)
+}
+
+/// Opening a picker must never block on a token exchange.
+pub fn cached(mut r: app.providers.Route) -> bool needs { app.sys.C, std.sys.Env, std.sys.Fs } {
+    let raw = app.config.read_file(app.home.path(FILE)) ?? return false
+    if (app.json.num_at(raw, "expires") ?? 0) <= app.sys.C.unix_ms() { return false }
+    apply(mut r, raw)
+}
+
+priv fn apply(mut r: app.providers.Route, raw: str) -> bool {
+    r.key = app.json.text_at(raw, "access_token") ?? ""
+    let account = app.json.text_at(raw, "account") ?? ""
+    if app.request.has_line_break(r.key) || app.request.has_line_break(account) || r.key.is_empty() { return false }
+    r.headers = "originator: typ0\n"
+    if !account.is_empty() { r.headers.push("ChatGPT-Account-Id: $account\n") }
+    true
+}
