@@ -1,17 +1,27 @@
 /// Claude Agent SDK transport. The SDK stays alive while typ0 approves and runs a tool.
 namespace app.subscription
 
-pub const HINT: str = "Install the Claude Agent SDK under ~/.typ0/sdk and run typ0 login claude-agent."
+pub const HINT: str = r#"Install the Claude Agent SDK with Node.js 22 or later, then sign in:
+npm install --prefix "$HOME/.typ0/sdk" --save-exact @anthropic-ai/claude-agent-sdk@0.3.358 @modelcontextprotocol/sdk@1.32.3
+typ0 login claude-agent"#
 
-pub fn login() -> u8 needs { app.sys.C } {
+pub fn login() -> u8 needs { app.sys.C, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let modules = app.home.path("sdk/node_modules")
+    if modules.is_empty() || !(std.sys.Fs.exists("$modules/@anthropic-ai/claude-agent-sdk/sdk.mjs") ?? false) ||
+        !(std.sys.Fs.exists("$modules/@modelcontextprotocol/sdk/package.json") ?? false) {
+        std.sys.Stdio.eprintln(HINT)
+        return 1
+    }
     let cmd = r#"
-cd "$HOME/.typ0/sdk" || { echo "Install the Claude Agent SDK in ~/.typ0/sdk first." >&2; exit 1; }
+cd "$HOME/.typ0/sdk" || exit 1
 unset NODE_PATH NODE_OPTIONS ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
 PATH="$PWD/node_modules/.bin:$PATH"
 node -e '
 const runtime = "@anthropic-ai/claude-agent-sdk-" + process.platform + "-" + process.arch
-const child = require("node:child_process").spawnSync(require.resolve(runtime + "/claude"),
+const executable = process.platform === "win32" ? "/claude.exe" : "/claude"
+const child = require("node:child_process").spawnSync(require.resolve(runtime + executable),
     ["auth", "login", "--claudeai"], {stdio:"inherit"})
+if (child.error) console.error(child.error.message)
 process.exit(child.status ?? 1)
 '
 "#

@@ -173,13 +173,15 @@ pub fn folder(path: str) -> str needs { std.sys.Fs } {
 pub fn resolve(path: str, cwd: str) -> str needs {
     std.sys.Env
 } {
-    let p: str = path.clone()
+    let p: str = if std.os.target() is .Windows { path.replace("\\", "/") } else { path.clone() }
     if p == "~" || p.starts_with("~/") {
-        let home: str = std.sys.Env.var("HOME") ?? cwd
+        let home: str = std.sys.home_dir() ?? cwd
         if p == "~" {
             return std.path.normalize(home)
         }
         p = std.path.join(home, p[2..].clone())
+    } else if std.os.target() is .Windows && p.len() >= 3 && p.byte(1) == ':' && p.byte(2) == '/' {
+        return std.path.normalize(p)
     } else if !p.starts_with("/") {
         p = std.path.join(cwd, p)
     }

@@ -60,7 +60,9 @@ esac
 fi
 [ $broken = true ] && r minor config '~/.typ0/config.json is not valid JSON' 'correct it or delete it'
 case $sandbox in
-not*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or no other sandbox around it';;
+not*) case $(uname -s) in
+MINGW*|MSYS*) r minor sandbox "$sandbox" "review commands before granting access";;
+*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or no other sandbox around it';; esac;;
 *\ but\ *) r minor sandbox "$sandbox" 'allow user namespaces';;
 *) r ok sandbox "$sandbox";;
 esac

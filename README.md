@@ -2,7 +2,7 @@
   <a href="https://typ0.sh"><img src=".github/assets/og.png" alt="typ0: a tiny coding agent written in Blood" width="100%"></a>
 </p>
 
-typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, in one file of under 300 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
+typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work. The packed macOS and Linux builds fit in one file under 300 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
 
 ## Install
 
@@ -11,6 +11,18 @@ curl -fsSL https://typ0.sh/install.sh | sh
 ```
 
 For macOS 15 or later (Apple silicon) and Linux (x86_64 and arm64, with glibc and libcurl). `typ0 upgrade` brings the next release. Or [try it in your browser](https://typ0.sh) first.
+
+### Windows x64
+
+Download the `typ0-windows-x86_64` artifact from a successful [Windows x64 workflow](.github/workflows/windows.yml) run and extract `typ0.exe` to a folder on your PATH. Install [Git for Windows](https://gitforwindows.org/) for shell commands, including `doctor`. The executable runs natively without WSL.
+
+```powershell
+typ0.exe --version
+typ0.exe doctor
+typ0.exe
+```
+
+Use a local drive for the workspace. Windows does not provide typ0's command sandbox. Commands run with your account's permissions. To upgrade, replace the executable.
 
 ## Use
 
@@ -103,6 +115,15 @@ You need [Blood](https://blood-lang.org) 0.0.20 and LLVM 23. `tools/ci/setup.sh`
 git clone https://github.com/galfrevn/typ0 && cd typ0
 tools/build.sh      # writes build/typ0
 ```
+
+### Build for Windows
+
+The Windows workflow builds in two stages because Blood 0.0.20 ships its compiler for Linux and macOS. To reproduce it locally, use the same source revision for both stages.
+
+1. On a Linux build host with Blood and LLVM 23, run `bash tools/windows-object.sh`. This compiles the agent and Blood's Windows runtime into an x64 COFF object.
+2. Copy `build/blood.obj` into the Windows checkout under `build\`. Run `tools\build.cmd` with Visual Studio Build Tools (Desktop development with C++ and the Windows SDK). It links the Win32 code into `build\typ0.exe`. Rebuild the object whenever the Blood sources change.
+
+Run `tools\build.cmd test` with Node.js 22 or later and Git for Windows installed to exercise the console and CLI against a local test server.
 
 `src/` holds the agent, one file per topic. `csrc/` is the C side, `tools/` builds and packs the file. Found a bug? [Open an issue](https://github.com/galfrevn/typ0/issues).
 

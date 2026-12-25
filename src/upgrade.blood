@@ -14,6 +14,10 @@ if [ "$("$1" --version)" = "typ0 $3" ]; then rm "$1.sh" "$1.old"; exit; fi
 mv -f "$1.old" "$1"; rm -f "$1.sh"; echo "the new version does not run here, the old one is back"; exit 1"#
 
 pub fn run() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if std.os.target() is .Windows {
+        std.sys.Stdio.eprintln("Replace typ0.exe with the latest Windows build to upgrade.")
+        return 1
+    }
     let place = "${std.sys.home_dir() ?? ""}/.local/bin/${app.NAME}"
     let why = not_installed(place)
     let text = if why.is_empty() { replace(place, mut why) } else { "" }

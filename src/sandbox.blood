@@ -42,6 +42,7 @@ priv const GIT_RUNS: str = "config:config.worktree:hooks:commondir:gitdir"
 /// The fence for a command of this kind, "" for none.
 pub fn fence(cfg: app.config.Config, kind: Kind, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if kind == .Open || cfg.sandbox == .Off || cfg.mode == .Full { return "" }
+    if std.os.target() is .Windows { return "unsupported" }
     let ws = std.path.resolve(cwd) ?? cwd.clone()
     let home = std.sys.home_dir() ?? "/nowhere"
     home = std.path.resolve(home) ?? home.clone()
@@ -81,6 +82,7 @@ pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sy
 
 /// PATH for what typ0 itself runs outside. The user's can start with folders of the project, where commands may have put other programs.
 pub fn path(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows { return "/ucrt64/bin:/mingw64/bin:/usr/bin:/bin:/cmd" }
     let out: Vec<str> = []
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
         if dir.starts_with("/") && !open_folder(dir, cwd) { out.push(dir.clone()) }
@@ -94,6 +96,14 @@ pub fn path_line(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } { "PATH=${ap
 
 /// Where that PATH has a program, "" for nowhere.
 pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows {
+        for dir in (std.sys.Env.var("PATH") ?? "").split(";") {
+            if dir.len() < 3 || dir.byte(1) != ':' || open_folder(dir, cwd) { continue }
+            let file = std.path.join(dir, "$name.exe")
+            if exists(file) { return file }
+        }
+        return ""
+    }
     for dir in path(cwd).split(":") {
         let file = std.path.join(dir, name)
         if exists(file) { return file }

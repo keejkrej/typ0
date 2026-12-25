@@ -255,6 +255,7 @@ priv fn os_name() -> str {
 
 @overflow(wrap)
 priv fn shell_name() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows { return "Git for Windows sh" }
     let s = std.sys.Env.var("SHELL") ?? (std.sys.Env.var("ComSpec") ?? "unknown")
     if s.is_empty() { "unknown" } else { s }
 }
