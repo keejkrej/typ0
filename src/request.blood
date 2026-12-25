@@ -1,8 +1,9 @@
 /// Builds the body of POST {base}/chat/completions for Vercel AI Gateway and other OpenAI-compatible servers.
 namespace app.request
 
-/// How much of the request a server understands. Bare: only what every server must.
-@derive(Copy, Eq) pub enum Dialect { Gateway, OpenRouter, OpenAi, Bare }
+/// How much of the request a server understands. Bare: only what every server must. Google wants its signatures back with the calls; Mistral
+/// sends the usage without being asked and does not know the option.
+@derive(Copy, Eq) pub enum Dialect { Gateway, OpenRouter, OpenAi, Google, Mistral, Bare }
 
 pub struct Options {
     pub model: str
@@ -12,6 +13,11 @@ pub struct Options {
     /// JSON array text from `app.tools.schemas()`, or "" for none.
     pub tools: str = ""
     pub dialect: Dialect = .Gateway
+    /// The Responses API, which knows its conversation by the name `session`; `bare` is without what it may refuse.
+    pub responses: bool = false
+    pub bare: bool = false
+    pub grouped: bool = false
+    pub session: str = ""
     /// DeepSeek and Moonshot want the model's thoughts back.
     pub echo: bool = false
     pub eyes: app.images.Eyes = app.images.Eyes {}
@@ -22,6 +28,10 @@ priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
 
 /// Writes over `out`, which the next step can use again.
 pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs { std.sys.Fs, std.sys.Env } {
+    if o.responses {
+        app.responses.body(mut out, msgs, o)
+        return
+    }
     let marks: bool = wants_marks(o)
     // What came last from outside: the provider's cache should reach up to there.
     let last = msgs.len()
@@ -40,13 +50,13 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs {
         write_msg(mut out, msgs[i], marks, i == last, back_as(o), o.eyes)
     }
     out.push_str("],\"stream\":true")
-    if o.dialect != .Bare { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
+    if o.dialect != .Bare && o.dialect != .Mistral { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
     if !o.tools.is_empty() {
         out.push_str(",\"tools\":")
         out.push_str(o.tools)
     }
     if !o.effort.is_empty() && o.dialect != .Bare {
-        let flat = o.dialect == .OpenAi
+        let flat = o.dialect != .Gateway && o.dialect != .OpenRouter
         out.push_str(if flat { ",\"reasoning_effort\":" } else { ",\"reasoning\":{\"effort\":" })
         app.json.quote(mut out, o.effort)
         if !flat { out.push_byte('}') }
@@ -60,10 +70,12 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs {
 }
 
 priv const ECHO: str = "reasoning_content"
+priv const IN_CALLS: str = "calls"
 
 /// The field in which the model gets its own reasoning back, "" when the server would refuse it. "sealed" takes only what the vendor sealed.
 priv fn back_as(o: Options) -> str {
     if o.echo { return ECHO }
+    if o.dialect == .Google { return IN_CALLS }
     if o.dialect != .Gateway && o.dialect != .OpenRouter { return "" }
     if o.model.starts_with("anthropic/") || o.model.starts_with("openai/") || o.model.starts_with("google/") { "sealed" } else { "reasoning" }
 }
@@ -74,7 +86,7 @@ priv fn wants_marks(o: Options) -> bool {
         .Gateway => o.model.starts_with("anthropic/"),
         .OpenRouter => o.model.contains("claude") || o.model.starts_with("qwen/"),
         .OpenAi => o.model.contains("claude"),
-        .Bare => false,
+        _ => false,
     }
 }
 
@@ -126,7 +138,7 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
     } else {
         app.json.quote(mut out, m.text)
     }
-    if back != ECHO && !back.is_empty() && !m.sealed.is_empty() {
+    if back != ECHO && back != IN_CALLS && !back.is_empty() && !m.sealed.is_empty() {
         out.push_str(",\"reasoning_details\":[")
         out.push_str(m.sealed)
         out.push_byte(']')
@@ -136,11 +148,13 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
     }
     if !m.calls.is_empty() {
         out.push_str(",\"tool_calls\":[")
+        let seals = if back == IN_CALLS { "[${m.sealed}]" } else { "" }
+        let sealed = app.json.array_items(seals, 0, seals.len()) ?? []
         for j in 0..m.calls.len() {
             if j > 0 {
                 out.push_byte(',')
             }
-            write_call(mut out, m.calls[j], marks)
+            write_call(mut out, m.calls[j], marks, if j < sealed.len() { ",${seals[sealed[j].0 + 1..sealed[j].1 - 1]}" } else { "" })
         }
         out.push_byte(']')
     }
@@ -150,7 +164,8 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
 /// Claude refuses ids like "functions.bash:0", which other models give.
 priv fn id_for(id: str, strict: bool) -> str { if strict { app.repair.plain_name(id) } else { id.clone() } }
 
-priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall, strict: bool) {
+/// `more` are fields that go with it, each after a comma.
+priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall, strict: bool, more: str) {
     out.push_str("{\"id\":")
     app.json.quote(mut out, id_for(c.id, strict))
     out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
@@ -158,13 +173,15 @@ priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall, strict: bool
     app.json.quote(mut out, app.repair.plain_name(c.name))
     out.push_str(",\"arguments\":")
     app.json.quote(mut out, if app.json.is_object(c.args) { c.args } else { "{}" })
-    out.push_str("}}")
+    out.push_byte('}')
+    out.push_str(more)
+    out.push_byte('}')
 }
 
 priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, mark: bool, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
     if parts || m.media.len() > 0 {
         out.push_byte('[')
-        if m.media.len() > 0 { app.images.push_parts(mut out, m, eyes) }
+        if m.media.len() > 0 { app.images.push_parts(mut out, m, eyes, false) }
         out.push_str(TEXT_PART)
         app.json.quote(mut out, m.text)
         if mark {
@@ -177,7 +194,7 @@ priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, m
 }
 
 @overflow(wrap)
-priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
+pub fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
         n += 96 + m.text.len() + m.reasoning.len() + m.sealed.len() + m.call_id.len()

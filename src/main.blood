@@ -2,7 +2,7 @@ namespace app
 
 /// The only place that holds the product name.
 pub const NAME: str = "typ0"
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub fn main() -> u8 {
     provide { std.sys.Host, app.sys.C } {
@@ -26,11 +26,17 @@ priv fn run(move args: app.cli.Args) -> u8 needs { app.sys.C, std.sys.Fs, std.sy
             if args.prompt == "codex" { return app.oauth.login() }
             if args.prompt == "claude-agent" { return app.subscription.login() }
             let cfg = app.config.load()
-            let .Some((name, key)) = app.login.read(cfg, "", args.prompt) else {
-                std.sys.Stdio.eprintln("$NAME: ${app.login.NOBODY}")
-                return 2
+            match app.login.read(cfg, app.login.Account { name: args.name.clone(), base: args.url.clone() }, args.prompt) {
+                .Ok(a) => {
+                    // What is missing the interface asks for, when there is somebody to answer.
+                    let ask = a.name.is_empty() || (args.model.is_empty() && app.sys.C.is_tty(1) == 1)
+                    if ask && a.key.is_empty() && a.base.is_empty() { app.tui.run(args, cfg, cwd()) } else { app_login(cfg, a, args.model) }
+                },
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("$NAME: $why")
+                    2
+                }
             }
-            if key.is_empty() { app.tui.run(args, cfg, cwd()) } else { app_login(cfg, name, key) }
         }
         .Models => app_list_models(app.config.load()),
         .Sessions => app_list_sessions(),
@@ -53,7 +59,7 @@ priv fn cwd() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 @inline(never)
-priv fn app_list_models(cfg: app.config.Config) -> u8 needs { std.sys.Fs, app.sys.C, std.sys.Stdio, std.sys.Env } {
+priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let catalog = app.catalog.Catalog {}
     catalog.start_all(cfg)
     while catalog.busy() {
@@ -77,16 +83,20 @@ priv fn app_list_models(cfg: app.config.Config) -> u8 needs { std.sys.Fs, app.sy
 }
 
 @inline(never)
-priv fn app_login(cfg: app.config.Config, name: str, key: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn app_login(cfg: app.config.Config, a: app.login.Account, model: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let v = app.login.Verdict {}
-    if name.is_empty() {
-        std.sys.Stdio.eprintln(app.login.ASKING)
-        let check = app.login.start(cfg.base, key)
-        while check.busy() {
-            if check.poll() is .Some(answer) { v = answer } else { let _ = app.sys.C.wait(500) }
-        }
+    std.sys.Stdio.eprintln(app.login.asking(a.name))
+    let check = app.login.start(cfg, a)
+    if !check.where_to().is_empty() { std.sys.Stdio.eprintln(check.where_to()) }
+    while check.busy() {
+        if check.poll() is .Some(answer) { v = answer } else { let _ = app.sys.C.wait(500) }
     }
-    v.save(name, key)
+    v.save(a)
+    if v.keep && !a.name.is_empty() {
+        let id = if model.starts_with("${a.name}/") { model.clone() } else { "${a.name}/$model" }
+        if model.is_empty() { v.text.push("\nChoose one: $NAME models lists them, $NAME login ${a.name} -m NAME makes one the default.") }
+        else if app.config.save("model", id) { v.text.push("\nThe default is now $id.") }
+    }
     if v.good { say("${v.text}\n") } else { std.sys.Stdio.eprintln("$NAME: ${v.text}") }
     if v.keep { 0 } else { 1 }
 }

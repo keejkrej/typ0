@@ -1,3 +1,5 @@
+#include <io.h>
+#include <fcntl.h>
 #include "platform.h"
 
 // Keep directory handles open without delete sharing while working on a leaf.
@@ -184,8 +186,12 @@ int sys_hold(const byte_t *s, size_t n) {
     HANDLE h =
         CreateFileW(path, GENERIC_WRITE, FILE_SHARE_DELETE, NULL, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     free(path);
-    return h == INVALID_HANDLE_VALUE ? -1 : 0;
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_NOINHERIT);
+    if (fd < 0) CloseHandle(h);
+    return fd;
 }
+void sys_let_go(int lock) { _close(lock); }
 // Use the portable Blood search and clone paths.
 int sys_grep_scan(const byte_t *root, size_t rn, const byte_t *rels, size_t sn, const byte_t *needle, size_t nn,
                   int flags, byte_t *hits, size_t hn) {

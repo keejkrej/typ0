@@ -1,0 +1,298 @@
+/// HTTP over the connections of csrc/wire.c, which the main loop reads as they come: one request and its answer. What that cannot do goes through
+/// libcurl: a certificate that only the keychain knows, a system without the library, a server that speaks something else. Only on macOS.
+namespace app.wire
+
+@derive(Copy, Eq) priv enum Stage { Opening, Sending, Reading, Over, Failed, Curl }
+
+/// Has to be closed in the end.
+pub struct Exchange {
+    priv stage: Stage = .Opening
+    /// Of the connection, or of the request at libcurl.
+    priv h: i32 = -1
+    priv url: str = ""
+    priv headers: str = ""
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv posts: bool = false
+    /// The head of the request and the first bytes of its body, so that they leave together.
+    priv first: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of the body is in `first`, and how much of both is sent.
+    priv along: u64 = 0
+    priv sent: u64 = 0
+    /// The connection has served another request before.
+    priv used: bool = false
+    /// It failed because that connection had died while nobody used it: a new one will do, at once.
+    pub stale: bool = false
+    priv reply: app.http.Reply = app.http.Reply.new()
+    /// The start of the body, which came with the head.
+    priv rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// All of a packed body is unpacked.
+    priv unzipped: bool = false
+    /// Where redirects have led, and how many they were.
+    priv at: str = ""
+    priv hops: u64 = 0
+    priv why: str = ""
+    /// Why libcurl does it.
+    pub detour: str = ""
+}
+
+priv const FIRST: u64 = 16384
+priv const MAX_HOPS: u64 = 5
+
+/// Only the fetch tool, whose first header is this one, follows redirects: a key goes nowhere else.
+pub fn open(url: str, headers: str, move body: std.bytes.Bytes) -> Exchange needs { app.sys.C } {
+    let c = Exchange { url: url.clone(), at: url.clone(), headers: headers.clone(), posts: !body.is_empty() }
+    c.body = body
+    c.dial()
+    c
+}
+
+/// Has a connection to the server of `url` ready for the next request. False when that is for libcurl.
+pub fn ahead(url: str) -> bool needs { app.sys.C } {
+    let u = app.http.parse(url) ?? return false
+    app.sys.C.wire_open(u.host, u.port.to_i32(), if u.tls { TLS | AHEAD } else { AHEAD }) != -2
+}
+
+priv const TLS: i32 = 1
+priv const FAR: i32 = 2
+priv const AHEAD: i32 = 4
+
+/// The model may have a URL fetched. Neither its name nor a redirect may lead to a local address, unless the URL itself is written as one.
+priv fn Exchange.fetches(c: Exchange) -> bool { c.headers.starts_with("User-Agent:") }
+priv fn is_number(host: [u8]) -> bool {
+    let dots: u64 = 0
+    let part: u64 = 0
+    for c in host {
+        if c == ':' { return true }
+        if c == '.' {
+            dots += 1
+            part = 0
+        } else {
+            if c < '0' || c > '9' { return false }
+            part = part * 10 + (c - '0').to_u64()
+            // With this it is a name, and a resolver may lead it anywhere.
+            if part > 255 { return false }
+        }
+    }
+    dots == 3
+}
+
+priv fn Exchange.dial(mut c: Exchange) needs { app.sys.C } {
+    c.reply = app.http.Reply.new()
+    c.sent = 0
+    let .Some(u) = app.http.parse(c.at) else {
+        c.through_curl("the address needs it")
+        return
+    }
+    let how = if u.tls { TLS } else { 0 }
+    if c.fetches() && (c.hops > 0 || !(u.host == "localhost" || is_number(u.host))) { how |= FAR }
+    c.h = app.sys.C.wire_open(u.host, u.port.to_i32(), how)
+    if c.h == -2 { c.through_curl(reason(-1)) } else if c.h < 0 { c.fail("Too many connections") } else {
+        c.first = app.http.head(u, c.headers, if c.posts { .Some(c.body.len()) } else { .None }, !c.posts && app.sys.C.unzip_ready() == 1)
+        c.along = std.num.min(c.body.len(), FIRST.saturating_sub(c.first.len()))
+        c.first.push_bytes(c.body.view_range(0, c.along))
+        c.stage = .Opening
+        c.step()
+    }
+}
+
+/// From the start, for a request of which nothing has been sent, or one that changes nothing.
+priv fn Exchange.through_curl(mut c: Exchange, why: str) needs { app.sys.C } {
+    c.hang_up(0)
+    c.detour = why.clone()
+    c.h = app.sys.C.net_open(c.url, c.headers, c.body)
+    c.stage = .Curl
+    if c.h < 0 { c.fail("The address cannot be used") }
+    c.forget()
+}
+
+/// What was needed to send it. The body is the largest thing in memory with a long conversation, and the head has the key.
+priv fn Exchange.forget(mut c: Exchange) {
+    c.body = std.bytes.Bytes.new()
+    c.first.zeroize()
+    c.first = std.bytes.Bytes.new()
+    if c.posts { c.headers = "" }
+}
+
+priv fn Exchange.hang_up(mut c: Exchange, keep: i32) needs { app.sys.C } {
+    if c.h >= 0 { app.sys.C.wire_close(c.h, keep) }
+    c.h = -1
+}
+
+priv fn Exchange.fail(mut c: Exchange, why: str) needs { app.sys.C } {
+    if c.stage != .Curl { c.hang_up(0) }
+    c.forget()
+    c.why = why.clone()
+    c.stage = .Failed
+}
+
+/// Why connection `h` failed, or for -1 why the last one was for libcurl, "" when none was.
+pub fn reason(h: i32) -> str needs { app.sys.C } {
+    let buf: [u8; 120] = [0; 120]
+    let n = app.sys.C.wire_why(h, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// Goes on with opening the connection and sending.
+priv fn Exchange.step(mut c: Exchange) needs { app.sys.C } {
+    if c.stage == .Opening {
+        let state = app.sys.C.wire_state(c.h)
+        if state == 0 { return }
+        if state < 0 {
+            let why = reason(c.h)
+            if state == -2 { c.through_curl(why) } else { c.fail(why) }
+            return
+        }
+        c.used = state == 2
+        c.stage = .Sending
+    }
+    while c.stage == .Sending {
+        let from = c.first.len()
+        let n = if c.sent < from { app.sys.C.wire_send(c.h, c.first.view_range(c.sent, from)) } else {
+            app.sys.C.wire_send(c.h, c.body.view_range(c.sent - from + c.along, c.body.len()))
+        }
+        if n == 0 { return }
+        if n < 0 {
+            // A server that has heard enough says why before it closes. Still .Sending: after half a request no other may follow.
+            if c.sent == 0 { c.lost() }
+            return
+        }
+        c.sent += n.to_u64()
+        if c.sent == from + c.body.len() - c.along {
+            c.stage = .Reading
+            c.forget()
+        }
+    }
+}
+
+/// The connection ended without an answer. A request that may have been carried out is not sent again, unless it changes nothing: the caller decides.
+priv fn Exchange.lost(mut c: Exchange) needs { app.sys.C } {
+    if c.used { c.hang_up(-1) }
+    if c.used && (c.sent == 0 || !c.posts) { c.dial() } else {
+        c.stale = c.used
+        c.fail("The server closed the connection without an answer")
+    }
+}
+
+/// 0 until the head of the answer is here, -1 when something went wrong, then `error` says what.
+pub fn Exchange.status(mut c: Exchange) -> i32 needs { app.sys.C } {
+    if c.stage == .Curl { return app.sys.C.net_status(c.h) }
+    c.step()
+    if (c.stage == .Reading || c.stage == .Sending) && c.reply.status == 0 { c.read_head() }
+    if c.stage == .Failed { -1 } else if c.stage == .Curl { 0 } else { c.reply.status }
+}
+
+@inline(never)
+priv fn Exchange.read_head(mut c: Exchange) needs { app.sys.C } {
+    let buf: [u8; 4096] = [0; 4096]
+    while (c.stage == .Reading || c.stage == .Sending) && c.reply.status == 0 {
+        let n = app.sys.C.wire_recv(c.h, mut buf)
+        if n == 0 { break }
+        if n < 0 {
+            c.lost()
+            continue
+        }
+        let kept = c.reply.feed(mut buf, n.to_u64())
+        c.rest.push_bytes(buf[0..kept])
+        if c.reply.bad() { c.odd() } else if c.reply.status != 0 { c.answered() }
+    }
+}
+
+/// The answer makes no sense here.
+priv fn Exchange.odd(mut c: Exchange) needs { app.sys.C } {
+    if c.posts { c.fail("The server's answer is not HTTP") } else { c.through_curl("the server's answer is not HTTP") }
+}
+
+priv fn Exchange.answered(mut c: Exchange) needs { app.sys.C } {
+    // An answer before the end of the request: the server does not want the rest.
+    if c.stage == .Sending {
+        c.reply.keep = false
+        c.stage = .Reading
+        c.forget()
+    }
+    let moved = c.reply.status > 300 && c.reply.status < 309 && !c.reply.location.is_empty() && c.reply.status != 304
+    if !moved || c.posts || !c.fetches() { return }
+    c.hang_up(0)
+    c.hops += 1
+    if c.hops > MAX_HOPS {
+        c.fail("Too many redirects")
+        return
+    }
+    c.rest.clear()
+    c.at = app.http.join(c.at, c.reply.location)
+    c.dial()
+}
+
+/// Bytes of the body into `out`: 0 when there are none now, -1 at the end. Then `status` tells whether that was the whole of it.
+pub fn Exchange.read(mut c: Exchange, mut out: [u8]) -> i64 needs { app.sys.C } {
+    if c.stage == .Curl { return app.sys.C.net_read(c.h, mut out) }
+    let status = c.status()
+    if status <= 0 { return status.to_i64() }
+    if c.reply.zipped { return c.read_zipped(mut out) }
+    if !c.rest.is_empty() {
+        let n = std.slice.copy_bytes(mut out, c.rest.view_of())
+        c.rest.consume(n)
+        return n.to_i64()
+    }
+    while c.stage == .Reading && !c.reply.over() {
+        let n = app.sys.C.wire_recv(c.h, mut out)
+        if n == 0 { return 0 }
+        let kept: u64 = 0
+        if n < 0 { c.reply.end(n == -1) } else { kept = c.reply.feed(mut out, n.to_u64()) }
+        if c.reply.bad() { c.fail("The connection closed before the answer was complete") }
+        if kept > 0 { return kept.to_i64() }
+    }
+    if c.stage == .Reading { c.done() } else { -1 }
+}
+
+/// The same for a body that is packed: what has arrived waits in `rest`.
+@inline(never)
+priv fn Exchange.read_zipped(mut c: Exchange, mut out: [u8]) -> i64 needs { app.sys.C } {
+    let buf: [u8; 4096] = [0; 4096]
+    while c.stage == .Reading {
+        if !c.rest.is_empty() {
+            let r = app.sys.C.wire_unzip(c.h, c.rest.view_of(), mut out)
+            let made = (r & 0xffff_ffff) >> 1
+            if r >= 0 { c.rest.consume((r >> 32).to_u64()) }
+            if r >= 0 && r & 1 == 1 {
+                // What follows is not part of it.
+                c.rest.clear()
+                c.unzipped = true
+            }
+            if r < 0 || (made == 0 && !c.rest.is_empty()) { c.fail("The answer cannot be unpacked") } else if made > 0 { return made }
+        } else if c.reply.over() {
+            if c.unzipped { return c.done() }
+            c.fail("The connection closed before the answer was complete")
+        } else {
+            let n = app.sys.C.wire_recv(c.h, mut buf)
+            if n == 0 { return 0 }
+            if n < 0 { c.reply.end(n == -1) } else {
+                let kept = c.reply.feed(mut buf, n.to_u64())
+                if !c.unzipped { c.rest.push_bytes(buf[0..kept]) }
+            }
+            if c.reply.bad() { c.fail("The connection closed before the answer was complete") }
+        }
+    }
+    -1
+}
+
+/// The connection is free for the next request.
+priv fn Exchange.done(mut c: Exchange) -> i64 needs { app.sys.C } {
+    c.hang_up(if c.reply.keep { 1 } else { 0 })
+    c.stage = .Over
+    -1
+}
+
+pub fn Exchange.has_failed(c: Exchange) -> bool { c.stage == .Failed }
+
+/// Seconds the server asked to wait, 0 when it did not.
+pub fn Exchange.retry_after(c: Exchange) -> u64 needs { app.sys.C } {
+    if c.stage == .Curl { app.sys.C.net_retry_after(c.h).to_u64() } else { c.reply.retry_after }
+}
+
+/// What went wrong, or "".
+pub fn Exchange.error(c: Exchange) -> str needs { app.sys.C } { if c.stage == .Curl { app.net.curl_error(c.h) } else { c.why.clone() } }
+
+/// Ends it, wherever it is.
+pub fn Exchange.close(mut c: Exchange) needs { app.sys.C } {
+    if c.stage == .Curl { app.sys.C.net_close(c.h) } else { c.hang_up(0) }
+}

@@ -116,3 +116,59 @@ int32_t sys_oauth_callback(const uint8_t *state, size_t len, uint8_t *out, size_
     listener = -1;
     return result;
 }
+
+#ifdef _WIN32
+void sys_random(uint8_t *out, size_t len) {
+    if (BCryptGenRandom(NULL, out, (ULONG)len, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ExitProcess(1);
+}
+
+static SOCKET door = INVALID_SOCKET, guests[8];
+static unsigned asking, next_guest;
+
+int32_t sys_door(int32_t open) {
+    if (door != INVALID_SOCKET) {
+        for (int i = 0; i < 8; i++) if (guests[i] != INVALID_SOCKET) closesocket(guests[i]);
+        closesocket(door);
+        door = INVALID_SOCKET;
+        WSACleanup();
+    }
+    WSADATA data;
+    if (!open || WSAStartup(MAKEWORD(2, 2), &data)) return -1;
+    for (int i = 0; i < 8; i++) guests[i] = INVALID_SOCKET;
+    door = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    if (door == INVALID_SOCKET) { WSACleanup(); return -1; }
+    struct sockaddr_in at = {0};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int size = sizeof at;
+    u_long nonblocking = 1;
+    if (ioctlsocket(door, FIONBIO, &nonblocking) || bind(door, (struct sockaddr *)&at, size) ||
+        listen(door, 8) || getsockname(door, (struct sockaddr *)&at, &size)) return sys_door(0);
+    return ntohs(at.sin_port);
+}
+
+int64_t sys_door_read(uint8_t *buf, size_t cap) {
+    SOCKET s;
+    while ((s = accept(door, NULL, NULL)) != INVALID_SOCKET) {
+        SOCKET *seat = &guests[next_guest++ % 8];
+        if (*seat != INVALID_SOCKET) closesocket(*seat);
+        *seat = s;
+    }
+    for (asking = 0; asking < 8; asking++) {
+        if (guests[asking] == INVALID_SOCKET) continue;
+        int n = recv(guests[asking], (char *)buf, (int)cap, 0);
+        if (n > 0) return n;
+        if (!n || WSAGetLastError() != WSAEWOULDBLOCK) {
+            closesocket(guests[asking]);
+            guests[asking] = INVALID_SOCKET;
+        }
+    }
+    return 0;
+}
+
+void sys_door_answer(const uint8_t *data, size_t len) {
+    send(guests[asking], (const char *)data, (int)len, 0);
+    closesocket(guests[asking]);
+    guests[asking] = INVALID_SOCKET;
+}
+#endif

@@ -38,6 +38,18 @@ pub extern service C {
     fn net_retry_after(h: i32) -> i32 = "sys_net_retry_after";
     fn net_error(h: i32, mut out: [u8]) -> i64 = "sys_net_error";
     fn net_close(h: i32) = "sys_net_close";
+    /// These are for src/wire.blood, on macOS alone.
+    fn wire_on() -> i32 = "sys_wire_on";
+    fn wire_open(host: [u8], port: i32, how: i32) -> i32 = "sys_wire_open";
+    fn wire_state(h: i32) -> i32 = "sys_wire_state";
+    fn wire_send(h: i32, data: [u8]) -> i64 = "sys_wire_send";
+    fn wire_recv(h: i32, mut out: [u8]) -> i64 = "sys_wire_recv";
+    fn wire_why(h: i32, mut out: [u8]) -> i64 = "sys_wire_why";
+    /// `keep`: 1 for another request, 0 for none, -1 when the others that wait for this host are no better.
+    fn wire_close(h: i32, keep: i32) = "sys_wire_close";
+    fn unzip_ready() -> i32 = "sys_unzip_ready";
+    /// The next part of a gzip body: bytes taken << 32 | bytes made << 1 | whether that was the end, or -1.
+    fn wire_unzip(h: i32, data: [u8], mut out: [u8]) -> i64 = "sys_wire_unzip";
     fn proc_spawn(cmd: [u8], cwd: [u8]) -> i32 = "sys_proc_spawn";
     fn proc_spawn_in(cmd: [u8], cwd: [u8], fence: [u8]) -> i32 = "sys_proc_spawn_in";
     fn proc_detach(cmd: [u8], cwd: [u8], fence: [u8], log: [u8]) -> i32 = "sys_proc_detach";
@@ -57,7 +69,16 @@ pub extern service C {
     fn mcp_watch(delta: i32) = "sys_mcp_watch";
     fn fleet_room(agents: i32) = "sys_fleet_room";
     fn clone(from: [u8], to: [u8]) -> i32 = "sys_clone";
+    /// Locks a file until this program ends or `let_go` gets the answer; -1 when somebody else has it.
     fn hold(path: [u8]) -> i32 = "sys_hold";
+    fn let_go(lock: i32) = "sys_let_go";
+    /// Bytes that nobody can guess, 256 at most.
+    fn random(mut out: [u8]) = "sys_random";
+    /// Opens (1) or closes (0) a door on 127.0.0.1 for the browser that comes back from a sign-in. Its port, or -1.
+    fn door(open: i32) -> i32 = "sys_door";
+    /// The start of the next request there, 0 bytes when nobody asks. `door_answer` then answers it.
+    fn door_read(mut out: [u8]) -> i64 = "sys_door_read";
+    fn door_answer(data: [u8]) = "sys_door_answer";
     fn remove_run(runs: [u8], name: [u8]) = "sys_remove_run";
     fn term_cooked() = "sys_term_cooked";
     fn question(open: i32) = "sys_question";

@@ -1,0 +1,477 @@
+/// Requests on the ChatGPT plan of the user: the sign-in that OpenAI documents for open source programs, and the tokens it gives.
+/// https://developers.openai.com/siwc/token-sharing-open-source
+namespace app.chatgpt
+
+pub const NAME: str = "chatgpt"
+pub const USAGE: str = "https://chatgpt.com/settings/usage"
+priv const AUTH: str = "https://auth.openai.com"
+priv const API: str = "https://api.openai.com/v1"
+pub const LIMIT: str = "The limit of your ChatGPT plan, or of this program in it, is reached. See https://chatgpt.com/settings/usage"
+priv const PLAN: str = "chatgpt.tokens.use.direct"
+/// A token lasts an hour. It is renewed so long before its end that a slow request still arrives with a good one.
+priv const EARLY_MS: u64 = 300_000
+priv const MAX_ANSWER: u64 = 65536
+priv const NO_TOKENS: str = "OpenAI sent no tokens"
+priv const UNWRITTEN: str = "~/.typ0/chatgpt.json cannot be written"
+priv const OTHER: str = "That is another account than before. /logout chatgpt twice forgets the old one"
+
+/// The account in ~/.typ0/chatgpt.json. `text` is the file: "host" names this computer, "client" is what OpenAI calls typ0 for this account, and
+/// "access", "refresh" and "expires" are gone after a sign-out.
+pub struct Login { path: str = "", auth: str = AUTH, text: str = "{}" }
+
+pub fn load() -> Login needs { std.sys.Fs, std.sys.Env } {
+    let l = Login { path: "${std.sys.Fs.resolve(app.home.path("")) ?? ""}/$NAME.json" }
+    l.text = std.sys.Fs.read_text(l.path) ?? ""
+    if !app.json.is_object(l.text) { l.text = "{}" }
+    // For tests, a port of this computer. It gets no tokens but its own: whoever sets the variable may also listen there.
+    let port = std.text.parse_u64(std.sys.Env.var("TYP0_CHATGPT") ?? "") ?? 0
+    let there = "http://127.0.0.1:$port"
+    if port > 0 && (l.get("refresh").is_empty() || l.get("server") == there) { l.auth = there }
+    l
+}
+
+pub fn Login.get(l: Login, name: str) -> str { app.json.text_at(l.text, name) ?? "" }
+
+priv fn Login.set(mut l: Login, name: str, value: str) {
+    l.text = app.json.with_field(l.text, name, if value.is_empty() { "" } else { app.json.quoted(value) }) ?? "{}"
+}
+
+priv fn Login.save(l: Login) -> bool needs { app.sys.C } {
+    let facts: [u64; 1] = [0]
+    let _ = app.sys.C.file_look(l.path, mut facts)
+    app.sys.C.file_save(l.path, l.text, 384, facts[0]) == 0
+}
+
+/// Whoever changes the file locks it first and then reads it again: a refresh token is good once. -1 when somebody else is at it.
+priv fn Login.lock(mut l: Login) -> i32 needs { app.sys.C } {
+    let lock = app.sys.C.hold("${l.path}.lock")
+    if lock < 0 { return lock }
+    let buf: [u8; 65536] = [0; 65536]
+    let n = app.sys.C.file_read(l.path, mut buf)
+    if n > 0 { l.text = std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+    lock
+}
+
+/// Forgets the tokens. What names the account stays, so that the next sign-in is the same client for OpenAI.
+priv fn Login.clear(mut l: Login) -> bool needs { app.sys.C } {
+    for name in ["access", "refresh", "expires"] { l.set(name, "") }
+    l.save()
+}
+
+/// Takes the tokens out of an answer. False when there are none in it. The refresh token stays when no other comes (RFC 6749, 6).
+priv fn Login.take(mut l: Login, answer: str) -> bool needs { app.sys.C } {
+    let access = app.json.text_at(answer, "access_token") ?? ""
+    let refresh = app.json.text_at(answer, "refresh_token") ?? l.get("refresh")
+    // It becomes a line of the request.
+    if access.is_empty() || refresh.is_empty() || access != app.login.visible(access) { return false }
+    l.set("access", access)
+    l.set("refresh", refresh)
+    let lasts = std.num.min(app.json.num_at(answer, "expires_in") ?? 3600, 86400)
+    l.text = app.json.with_field(l.text, "expires", "${app.sys.C.unix_ms() + lasts * 1000}") ?? "{}"
+    true
+}
+
+/// `text` of OpenAI without the token that went there.
+priv fn Login.hide(l: Login, text: str) -> str {
+    let refresh = l.get("refresh")
+    if refresh.is_empty() { text.clone() } else { text.replace(refresh, "[key]") }
+}
+
+/// Milliseconds until its token ends.
+priv fn Login.left(l: Login) -> u64 needs { app.sys.C } { (app.json.num_at(l.text, "expires") ?? 0).saturating_sub(app.sys.C.unix_ms()) }
+
+pub fn server() -> app.providers.Route needs { std.sys.Fs, std.sys.Env } {
+    let l = load()
+    let r = app.providers.Route { name: NAME, base: API, key: l.get("access"), responses: true }
+    if l.auth != AUTH { r.base = "${l.auth}/v1" }
+    if r.key.is_empty() { r.problem = "Not signed in to ChatGPT. Run /login $NAME." }
+    r
+}
+
+priv fn post(url: str, form: str) -> app.net.Call needs { app.sys.C } {
+    app.net.open(url, "Content-Type: application/x-www-form-urlencoded\nAccept: application/json\n", std.bytes.Bytes.from_vec(std.bytes.of_str(form)))
+}
+
+/// Adds "name=value" to a form or a query.
+priv fn pair(mut out: str, name: str, value: str) {
+    if !out.is_empty() && !out.ends_with("?") { out.push_byte('&') }
+    out.push("$name=")
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { out.push_byte(c) } else {
+            out.push_byte('%')
+            push_hex(mut out, "0123456789ABCDEF", c)
+        }
+    }
+}
+
+priv fn push_hex(mut out: str, digits: str, c: u8) {
+    out.push_byte(digits.byte((c >> 4).to_u64()))
+    out.push_byte(digits.byte((c & 15).to_u64()))
+}
+
+/// A form for the address that gives tokens.
+priv fn grant(kind: str, client: str) -> str {
+    let form = ""
+    pair(mut form, "grant_type", kind)
+    pair(mut form, "client_id", client)
+    pair(mut form, "resource", API)
+    form
+}
+
+/// Whether its token is good for a request, for longer than `least`: also another one than `old`, which may be `refused`.
+priv fn Login.serves(l: Login, old: str, refused: bool, least: u64) -> bool needs { app.sys.C } {
+    !old.is_empty() && l.left() > least && !(refused && l.get("access") == old)
+}
+
+/// A request that waits for a new token.
+pub struct Renewal {
+    login: Login
+    lock: i32
+    answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub url: str
+    /// With the token `old`.
+    pub headers: str
+    old: str
+    pub body: std.bytes.Bytes
+    /// Why there will be none.
+    pub why: str = ""
+}
+
+/// Opens a request with the token `old` in its headers, or first asks for a new one when that ends soon or was `refused`. The refresh token is
+/// good once, so only one window asks, and the others read what it got.
+pub fn open(old: str, refused: bool, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let login = load()
+    if login.serves(old, refused, EARLY_MS) { return app.net.open(url, headers.replace(old, login.get("access")), body) }
+    let lock = login.lock()
+    // Another window may have renewed it in the meantime, or is at it while the token still holds.
+    if login.serves(old, refused, if lock < 0 { 0 } else { EARLY_MS }) {
+        if lock >= 0 { app.sys.C.let_go(lock) }
+        return app.net.open(url, headers.replace(old, login.get("access")), body)
+    }
+    let r = Renewal { login, lock, url: url.clone(), headers: headers.clone(), old: old.clone(), body: body }
+    // The old refresh token is worth nothing once the answer is here, so a file that cannot take the new one is found out before.
+    if lock < 0 || r.login.get("refresh").is_empty() || !r.login.save() {
+        r.why = if lock < 0 { "another window is renewing the ChatGPT sign-in" } else if r.login.get("refresh").is_empty() { "signed out of ChatGPT" } else { UNWRITTEN }
+        r.stop()
+        return app.net.after(app.net.none(), r)
+    }
+    let form = grant("refresh_token", r.login.get("client"))
+    pair(mut form, "refresh_token", r.login.get("refresh"))
+    app.net.after(post("${r.login.auth}/api/accounts/oauth/token", form), r)
+}
+
+pub fn Renewal.stop(mut r: Renewal) needs { app.sys.C } {
+    if r.lock >= 0 { app.sys.C.let_go(r.lock) }
+    r.lock = -1
+}
+
+/// The status once `net` has brought the answer about the token.
+pub fn Renewal.read(mut r: Renewal, mut net: app.net.Call) -> Option<i32> needs { app.sys.C } { finish(mut net, mut r.answer) }
+
+/// Keeps the new token. False when there is none, and `why` says so.
+pub fn Renewal.done(mut r: Renewal, status: i32, why: str) -> bool needs { app.sys.C } {
+    let text = std.text.from_utf8_lossy(r.answer.view_of())
+    let good = status == 200 && r.login.take(text)
+    if good {
+        let _ = r.login.save()
+        r.headers = r.headers.replace(r.old, r.login.get("access"))
+        r.why = "renewed"
+    } else if (status == 400 || status == 401) && (text.contains("invalid_grant") || text.contains("refresh_token") || text.contains("token_expired")) {
+        // These say that the sign-in is over; anything else may be better in a moment.
+        let _ = r.login.clear()
+        r.why = "The ChatGPT sign-in has ended"
+    } else {
+        // An answer with status 200 has tokens in it, so nobody gets to see it.
+        r.why = if status < 0 { why.clone() } else if status == 200 { NO_TOKENS } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
+        if r.why.is_empty() { r.why = "no answer from OpenAI" }
+    }
+    r.stop()
+    good
+}
+
+/// The status once the whole answer is there.
+priv fn finish(mut net: app.net.Call, mut answer: std.bytes.Bytes) -> Option<i32> needs { app.sys.C } {
+    let buf: [u8; 4096] = [0; 4096]
+    loop {
+        let n = net.read(mut buf)
+        if n == 0 { return .None }
+        if n < 0 { return .Some(net.status()) }
+        if answer.len() < MAX_ANSWER { answer.push_bytes(buf[0..n.to_u64()]) }
+    }
+}
+
+/// Browser, tokens, end. A sign-out has only the last request.
+pub struct SignIn {
+    login: Login = Login {}
+    /// The address that starts it is on this computer, because the real one is too long for a terminal.
+    page: str = ""
+    /// What the user reads, "" when the browser is done.
+    pub how: str = ""
+    state: str = ""
+    nonce: str = ""
+    verifier: str = ""
+    client: str = ""
+    back: str = ""
+    net: app.net.Call = app.net.none()
+    answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub leaving: bool = false
+    lock: i32 = -1
+}
+
+/// A code that nobody can guess.
+priv fn secret_code() -> str needs { app.sys.C } {
+    let bytes: [u8; 32] = [0; 32]
+    app.sys.C.random(mut bytes)
+    url_text(bytes)
+}
+
+/// Base64 as addresses have it.
+priv fn url_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    app.images.push_base64(mut out, bytes)
+    (out.into_str() ?? "").replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+/// SHA-256 of at most 55 bytes, which are one block. The one of the library is 10 KB larger.
+@overflow(wrap)
+priv fn sha256(text: str) -> Vec<u8> {
+    let w: [u32; 64] = [0; 64]
+    let n = text.len()
+    for i in 0..n { w[i / 4] |= text.byte(i).to_u32() << (24 - i % 4 * 8).to_u32() }
+    w[n / 4] |= 128u32 << (24 - n % 4 * 8).to_u32()
+    w[15] = (n * 8).to_u32()
+    let first: [u32; 8] = [0; 8]
+    let k: [u32; 64] = [0; 64]
+    let count: u64 = 0
+    let prime: u64 = 2
+    while count < 64 {
+        let d: u64 = 2
+        while prime % d != 0 { d += 1 }
+        if d == prime {
+            if count < 8 { first[count] = root(prime.to_f64(), 2.0) }
+            k[count] = root(prime.to_f64(), 3.0)
+            count += 1
+        }
+        prime += 1
+    }
+    let h = first
+    for i in 0..64 {
+        if i >= 16 {
+            let a = w[i - 15]
+            let b = w[i - 2]
+            w[i] = w[i - 16] + w[i - 7] + (turn(a, 7) ^ turn(a, 18) ^ a >> 3) + (turn(b, 17) ^ turn(b, 19) ^ b >> 10)
+        }
+        let a = h[0]
+        let e = h[4]
+        let t = h[7] + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + (e & h[5] ^ ~e & h[6]) + k[i] + w[i]
+        let u = (turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + (a & h[1] ^ a & h[2] ^ h[1] & h[2])
+        for j in 0..7 { h[7 - j] = h[6 - j] }
+        h[4] += t
+        h[0] = t + u
+    }
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(((h[i / 4] + first[i / 4]) >> (24 - i % 4 * 8).to_u32() & 255).to_u8()) }
+    out
+}
+
+@overflow(wrap)
+priv fn turn(x: u32, n: u32) -> u32 { x >> n | x << (32 - n) }
+
+/// The first 32 bits behind the point of the square or cube root of a prime: these are the constants of SHA-256.
+priv fn root(n: f64, power: f64) -> u32 {
+    let x = n
+    for _ in 0..60 {
+        let below = if power > 2.0 { x * x } else { x }
+        x = x - (x * below - n) / (power * below)
+    }
+    ((x * 4294967296.0).to_u64() & 0xffffffff).to_u32()
+}
+
+priv fn url_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let held: u32 = 0
+    let bits: u32 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let v = if c == '-' { 62 } else if c == '_' { 63 } else if c >= 'a' { c - 71 } else if c >= 'A' { c - 65 } else if c >= '0' { c + 4 } else { 0 }
+        held = (held << 6 | v.to_u32()) & 0xffff
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((held >> bits & 255).to_u8())
+        }
+    }
+    out
+}
+
+pub fn SignIn.is_on(s: SignIn) -> bool { !s.page.is_empty() || s.net.is_open() || s.leaving }
+
+/// Opens the browser, unless it would open on a computer where nobody sits.
+pub fn sign_in() -> SignIn needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let _ = app.home.folder("")
+    let s = SignIn { login: load(), state: secret_code(), nonce: secret_code(), verifier: secret_code() }
+    if s.login.get("host").is_empty() {
+        s.login.set("host", "urn:uuid:${new_uuid()}")
+        let _ = s.login.save()
+    }
+    let port = app.sys.C.door(1)
+    s.back = "http://127.0.0.1:$port/auth/callback"
+    s.page = "http://127.0.0.1:$port/${secret_code()[0..12]}"
+    s.how = "Say yes in your browser. If it did not open, go to ${s.page}\nWhen ${app.NAME} runs on another computer than the browser, connect with: ssh -L $port:127.0.0.1:$port"
+    if std.sys.Env.var("SSH_CONNECTION") is .None {
+        let _ = app.sys.C.proc_detach("${app.sandbox.path_line(".")}open ${s.page} || xdg-open ${s.page}", "", "", "/dev/null")
+    }
+    s
+}
+
+/// The page of OpenAI where the user says yes.
+priv fn SignIn.address(s: SignIn) -> str {
+    let out = "${s.login.auth}/api/accounts/authorize?"
+    let client = s.login.get("client")
+    pair(mut out, "client_id", if client.is_empty() { "dynamic_agent_client" } else { client })
+    if client.is_empty() { pair(mut out, "agent_name_hint", app.NAME) }
+    let prompt = s.login.get("prompt")
+    if !prompt.is_empty() { pair(mut out, "prompt", prompt) }
+    pair(mut out, "ext_agent_host_id", s.login.get("host"))
+    pair(mut out, "response_type", "code")
+    pair(mut out, "redirect_uri", s.back)
+    pair(mut out, "scope", "openid profile email offline_access resource.invoke $PLAN")
+    pair(mut out, "resource", API)
+    pair(mut out, "state", s.state)
+    pair(mut out, "nonce", s.nonce)
+    pair(mut out, "code_challenge_method", "S256")
+    pair(mut out, "code_challenge", url_text(sha256(s.verifier)))
+    out
+}
+
+/// Version 4: random, but for 6 bits that say so.
+priv fn new_uuid() -> str needs { app.sys.C } {
+    let bytes: [u8; 16] = [0; 16]
+    app.sys.C.random(mut bytes)
+    bytes[6] = bytes[6] & 15 | 64
+    bytes[8] = bytes[8] & 63 | 128
+    let out = ""
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        push_hex(mut out, "0123456789abcdef", bytes[i])
+    }
+    out
+}
+
+/// A value of a query as it stands there, "" when it is missing.
+priv fn value_of(query: str, name: str) -> str {
+    for part in query.split("&") { if part.starts_with("$name=") { return part[name.len() + 1..].clone() } }
+    ""
+}
+
+/// None while it goes on, then "" when all is well, or what went wrong.
+pub fn SignIn.poll(mut s: SignIn) -> Option<str> needs { app.sys.C } {
+    if !s.leaving && !s.net.is_open() { return s.wait_for_browser() }
+    if s.lock < 0 {
+        s.lock = s.login.lock()
+        if s.lock < 0 { return .None }
+        if s.leaving && !s.leave() { return .Some("") }
+    }
+    let status = finish(mut s.net, mut s.answer) ?? return .None
+    let why = if status < 0 { s.net.error() } else if status == 200 { "" } else { s.login.hide(app.stream.error_text("OpenAI", status, s.answer.view_of())) }
+    if s.leaving {
+        if !s.login.clear() { why = UNWRITTEN }
+        else if !why.is_empty() { why = "Signed out here, but OpenAI did not confirm it ($why). You can disconnect ${app.NAME} in the settings of ChatGPT." }
+    } else if why.is_empty() { why = s.take() }
+    s.net.close()
+    .Some(why)
+}
+
+priv fn SignIn.wait_for_browser(mut s: SignIn) -> Option<str> needs { app.sys.C } {
+    if s.back.contains(":-1/") { return .Some("no port on 127.0.0.1 could be opened") }
+    let buf: [u8; 8192] = [0; 8192]
+    loop {
+        let n = app.sys.C.door_read(mut buf)
+        if n <= 0 { return .None }
+        let words = std.text.from_utf8_lossy(buf[0..n.to_u64()]).split(" ")
+        let path = if words.len() > 1 && words[0] == "GET" { words[1].clone() } else { "" }
+        if !path.is_empty() && s.page.ends_with(path) && path.len() == 13 {
+            app.sys.C.door_answer("HTTP/1.1 302 Found\r\nLocation: ${s.address()}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            continue
+        }
+        let query = path.replace("?", "&")
+        // Any page can send the browser here; only OpenAI knows the state.
+        if !path.starts_with("/auth/callback?") || value_of(query, "state") != s.state {
+            app.sys.C.door_answer("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            continue
+        }
+        app.sys.C.door_answer("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe rest happens in ${app.NAME}. You can close this page.")
+        let _ = app.sys.C.door(0)
+        s.page = ""
+        s.how = ""
+        let why = app.login.visible(value_of(query, "error"))
+        if !why.is_empty() { return .Some(if why == "access_denied" { "You did not allow it in the browser" } else { "OpenAI said $why" }) }
+        // The first sign-in makes a client of its own for this account; later ones may leave it out, but not change it.
+        let client = value_of(query, "client_id")
+        let known = s.login.get("client")
+        if client.is_empty() { client = known.clone() }
+        if !known.is_empty() && known != client { return .Some(OTHER) }
+        s.client = client.clone()
+        let form = grant("authorization_code", client)
+        pair(mut form, "code_verifier", s.verifier)
+        pair(mut form, "redirect_uri", s.back)
+        // The code is written for an address already.
+        s.net = post("${s.login.auth}/api/accounts/oauth/token", "$form&code=${value_of(query, "code")}")
+        return .None
+    }
+}
+
+/// Keeps the tokens when they are for this sign-in and for the plan.
+priv fn SignIn.take(mut s: SignIn) -> str needs { app.sys.C } {
+    let answer = std.text.from_utf8_lossy(s.answer.view_of())
+    // It came from OpenAI itself over TLS, so its signature need not be looked at (OpenID Connect Core, 3.1.3.7).
+    let parts = (app.json.text_at(answer, "id_token") ?? "").split(".")
+    let id = if parts.len() == 3 { std.text.from_utf8_lossy(url_bytes(parts[1])) } else { "" }
+    let whose = app.json.text_at(id, "sub") ?? ""
+    let ends = (app.json.num_at(id, "exp") ?? 0).saturating_mul(1000)
+    let audience = app.json.raw_at(id, "aud").replace("[", "").replace("]", "")
+    if whose.is_empty() || (app.json.text_at(id, "nonce") ?? "") != s.nonce || (app.json.text_at(id, "iss") ?? "") != AUTH
+        || audience != app.json.quoted(s.client) || ends < app.sys.C.unix_ms() { return "OpenAI's answer does not belong to this sign-in" }
+    let before = s.login.get("sub")
+    if !before.is_empty() && before != whose { return OTHER }
+    s.login.set("server", s.login.auth)
+    s.login.set("client", s.client)
+    s.login.set("sub", whose)
+    s.login.set("email", app.stream.plain(app.json.text_at(id, "email") ?? ""))
+    let allowed = (app.json.text_at(answer, "scope") ?? "").split(" ").contains(PLAN)
+    // OpenAI asks a client that it knows only when told to.
+    s.login.set("prompt", if allowed { "" } else { "consent" })
+    if !allowed {
+        let _ = s.login.clear()
+        return "The account did not allow ${app.NAME} to use its plan. Allow it with /login $NAME, or take an API key: /login openai"
+    }
+    if !s.login.take(answer) { return NO_TOKENS }
+    if s.login.save() { "" } else { UNWRITTEN }
+}
+
+pub fn SignIn.stop(mut s: SignIn) needs { app.sys.C } {
+    if s.lock >= 0 { app.sys.C.let_go(s.lock) }
+    if !s.page.is_empty() { let _ = app.sys.C.door(0) }
+    if s.net.is_open() { s.net.close() }
+    s = SignIn {}
+}
+
+/// Ends the sign-in at OpenAI too. When that is done already it forgets which account it was, so that the next can be another.
+pub fn sign_out() -> SignIn needs { std.sys.Fs, std.sys.Env } { SignIn { login: load(), leaving: true } }
+
+/// False when there is nobody to ask.
+priv fn SignIn.leave(mut s: SignIn) -> bool needs { app.sys.C } {
+    let refresh = s.login.get("refresh")
+    if refresh.is_empty() {
+        for name in ["client", "sub", "email", "prompt"] { s.login.set(name, "") }
+        let _ = s.login.clear()
+        return false
+    }
+    let form = ""
+    pair(mut form, "token", refresh)
+    pair(mut form, "token_type_hint", "refresh_token")
+    pair(mut form, "client_id", s.login.get("client"))
+    s.net = post("${s.login.auth}/api/accounts/oauth/revoke", form)
+    true
+}

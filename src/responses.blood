@@ -1,90 +1,178 @@
-/// Codex uses the Responses API with stateless input and flat tool definitions.
+/// OpenAI's Responses API: the body of a request, and the events of its answer. Its newest models take tools nowhere else.
 namespace app.responses
 
-pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Options) {
-    let instructions = ""
-    out.push_str("{\"store\":false,\"stream\":true,\"model\":")
+/// Writes over `out`. Nothing is stored there, so each request has the whole conversation.
+pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Options) needs { std.sys.Fs, std.sys.Env } {
+    write_body(mut out, msgs, o, false)
+}
+
+pub fn codex_body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Options) needs { std.sys.Fs, std.sys.Env } {
+    write_body(mut out, msgs, o, true)
+}
+
+priv fn write_body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Options, codex: bool) needs { std.sys.Fs, std.sys.Env } {
+    out.clear()
+    out.reserve(app.request.cap_body(msgs, o))
+    out.push_str("{\"model\":")
     app.json.quote(mut out, o.model)
+    out.push_str(",\"store\":false,\"stream\":true")
+    if codex {
+        let instructions = ""
+        for m in msgs {
+            if m.role == .System { instructions.push(m.text); instructions.push("
+") }
+        }
+        out.push_str(",\"instructions\":")
+        app.json.quote(mut out, instructions)
+        if !o.effort.is_empty() {
+            out.push_str(",\"reasoning\":{\"effort\":")
+            app.json.quote(mut out, o.effort)
+            out.push_byte('}')
+        }
+    } else if !o.bare {
+        // Some accounts may not ask for the summary, some models know no effort.
+        out.push_str(",\"reasoning\":{\"summary\":\"auto\"")
+        field(mut out, "effort", o.effort)
+        out.push_byte('}')
+        field(mut out, "prompt_cache_key", o.session)
+    }
+    push_tools(mut out, o.tools, o.grouped)
+    // The text of the system comes first here: as `instructions` it stays out of the cache.
     out.push_str(",\"input\":[")
     let comma = false
     for m in msgs {
-        if m.role == .System { instructions.push(m.text); instructions.push("\n"); continue }
-        if !m.text.is_empty() || m.calls.len() == 0 {
-            if comma { out.push_byte(',') }
-            comma = true
-            if m.role == .Tool {
-                out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
-                app.json.quote(mut out, m.call_id)
-                out.push_str(",\"output\":")
-            } else {
-                let role = if m.role == .User { "user" } else { "assistant" }
-                out.push_str("{\"role\":\"$role\",\"content\":")
-            }
-            app.json.quote(mut out, m.text)
-            out.push_byte('}')
-        }
-        for call in m.calls {
-            if comma { out.push_byte(',') }
-            comma = true
-            out.push_str("{\"type\":\"function_call\",\"call_id\":")
-            app.json.quote(mut out, call.id)
-            out.push_str(",\"name\":")
-            app.json.quote(mut out, call.name)
-            out.push_str(",\"arguments\":")
-            app.json.quote(mut out, call.args)
-            out.push_byte('}')
-        }
-    }
-    out.push_str("],\"instructions\":")
-    app.json.quote(mut out, instructions)
-    if !o.effort.is_empty() {
-        out.push_str(",\"reasoning\":{\"effort\":")
-        app.json.quote(mut out, o.effort)
-        out.push_byte('}')
-    }
-    out.push_str(",\"tools\":[")
-    comma = false
-    for span in app.json.array_items(o.tools, 0, o.tools.len()) ?? [] {
-        let f = app.json.raw_at(o.tools[span.0..span.1].clone(), "function")
-        if f.len() < 3 { continue }
+        if codex && m.role == .System { continue }
         if comma { out.push_byte(',') }
         comma = true
-        out.push_str("{\"type\":\"function\",")
-        out.push_str_range(f, 1, f.len() - 1)
+        push_msg(mut out, m, o.eyes, o.grouped)
     }
     out.push_str("]}")
 }
 
-/// Only completed tool items may reach the approval loop.
-pub fn event(raw: str, mut out: Vec<app.types.StreamEvent>) {
-    let kind = app.json.text_at(raw, "type") ?? ""
-    if kind == "response.output_text.delta" {
-        out.push(.Text(app.json.text_at(raw, "delta") ?? ""))
-    } else if kind == "response.reasoning_summary_text.delta" {
-        out.push(.Reasoning(app.json.text_at(raw, "delta") ?? ""))
-    } else if kind == "response.output_item.done" {
-        let item = app.json.raw_at(raw, "item")
-        if (app.json.text_at(item, "type") ?? "") != "function_call" { return }
-        let index = app.json.num_at(raw, "output_index") ?? 0
-        let name = app.json.text_at(item, "name") ?? ""
-        let args = app.json.text_at(item, "arguments") ?? ""
-        let id = app.json.text_at(item, "call_id") ?? ""
-        if name.is_empty() || id.is_empty() || !app.json.is_object(args) {
-            out.push(.Failed("Invalid function call"))
-            return
+/// `,"name":"value"`, or nothing without a value.
+priv fn field(mut out: std.bytes.Bytes, name: str, value: str) {
+    if value.is_empty() { return }
+    out.push_str(",\"$name\":")
+    app.json.quote(mut out, value)
+}
+
+/// The same tools as for a chat completion, each one level flatter. A ChatGPT plan takes them only in a group with a name.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: str, grouped: bool) {
+    if tools.is_empty() { return }
+    out.push_str(",\"tools\":[")
+    if grouped { out.push_str("{\"type\":\"namespace\",\"name\":\"${app.NAME}\",\"description\":\"Work in the user's folder\",\"tools\":[") }
+    let bytes: [u8] = tools
+    for item in app.json.array_items(bytes, 0, bytes.len) ?? [] {
+        if item.0 > 1 { out.push_byte(',') }
+        // Otherwise the server makes every parameter a must.
+        out.push_str("{\"type\":\"function\",\"strict\":false,")
+        out.push_str(app.json.raw_at(tools[item.0..item.1].clone(), "function")[1..])
+    }
+    out.push_str(if grouped { "]}]" } else { "]" })
+}
+
+priv fn push_msg(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: app.images.Eyes, grouped: bool) needs { std.sys.Fs, std.sys.Env } {
+    if m.role != .Assistant {
+        out.push_str(match m.role {
+            .System => "{\"role\":\"developer\",\"content\":",
+            .Tool => "{\"type\":\"function_call_output\"",
+            _ => "{\"role\":\"user\",\"content\":",
+        })
+        if m.role == .Tool {
+            field(mut out, "call_id", m.call_id)
+            out.push_str(",\"output\":")
         }
-        out.push(.CallStart { index: index, id: id, name: name })
-        out.push(.CallArgs { index: index, part: args })
-    } else if kind == "response.completed" || kind == "response.incomplete" {
-        let usage = app.json.raw_at(app.json.raw_at(raw, "response"), "usage")
+        if m.media.is_empty() { app.json.quote(mut out, m.text) } else {
+            out.push_byte('[')
+            app.images.push_parts(mut out, m, eyes, true)
+            out.push_str("{\"type\":\"input_text\",\"text\":")
+            app.json.quote(mut out, m.text)
+            out.push_str("}]")
+        }
+        out.push_byte('}')
+        return
+    }
+    // What the model thought and said goes back as it came, in its order.
+    let items = "[${m.sealed}]"
+    let bytes: [u8] = items
+    let said = m.text.is_empty() && !m.calls.is_empty()
+    for item in app.json.array_items(bytes, 0, bytes.len) ?? [] {
+        if app.json.text_at(items[item.0..item.1].clone(), "type") == .Some("message") { said = true }
+    }
+    out.push_str(m.sealed)
+    let sep = if m.sealed.is_empty() { "" } else { "," }
+    if !said {
+        out.push_str("$sep{\"role\":\"assistant\",\"content\":")
+        app.json.quote(mut out, m.text)
+        out.push_byte('}')
+        sep = ","
+    }
+    for c in m.calls {
+        out.push_str("$sep{\"type\":\"function_call\"")
+        field(mut out, "call_id", c.id)
+        field(mut out, "name", app.repair.plain_name(c.name))
+        if grouped { field(mut out, "namespace", app.NAME) }
+        field(mut out, "arguments", if app.json.is_object(c.args) { c.args } else { "{}" })
+        out.push_byte('}')
+        sep = ","
+    }
+}
+
+/// Reads one event. `spoke` remembers that there was text, because the next message begins without a space.
+pub fn event(text: str, completed_only: bool, mut spoke: bool, mut out: Vec<app.types.StreamEvent>) {
+    let kind = app.json.text_at(text, "type") ?? ""
+    let index = app.json.num_at(text, "output_index") ?? 0
+    let part = app.json.text_at(text, "delta") ?? ""
+    let item = app.json.raw_at(text, "item")
+    let what = app.json.text_at(item, "type") ?? ""
+    if kind == "response.output_text.delta" || kind == "response.refusal.delta" {
+        spoke = true
+        out.push(.Text(part))
+    } else if kind == "response.reasoning_summary_text.delta" || kind == "response.reasoning_text.delta" {
+        out.push(.Reasoning(part))
+    } else if kind == "response.reasoning_summary_text.done" {
+        out.push(.Reasoning("\n\n"))
+    } else if kind == "response.function_call_arguments.delta" {
+        if !completed_only { out.push(.CallArgs { index, part }) }
+    } else if kind == "response.output_item.added" {
+        if what == "message" && spoke { out.push(.Text("\n\n")) }
+        if !completed_only && what == "function_call" {
+            out.push(.CallStart { index, id: app.json.text_at(item, "call_id") ?? "", name: app.json.text_at(item, "name") ?? "" })
+        }
+    } else if kind == "response.output_item.done" {
+        if completed_only && what == "function_call" {
+            let id = app.json.text_at(item, "call_id") ?? ""
+            let name = app.json.text_at(item, "name") ?? ""
+            let args = app.json.text_at(item, "arguments") ?? ""
+            if name.is_empty() || id.is_empty() || !app.json.is_object(args) {
+                out.push(.Failed("Invalid function call"))
+                return
+            }
+            out.push(.CallStart { index, id, name })
+            out.push(.CallArgs { index, part: args })
+        }
+        if what == "reasoning" || what == "message" { out.push(.Sealed { signed: false, fields: item[1..item.len() - 1].clone() }) }
+    } else if kind == "error" || kind.starts_with("response.") {
+        end(kind, if kind == "error" { text } else { app.json.raw_at(text, "response") }, mut out)
+    }
+}
+
+/// The last event: the reply is whole, or the server says what stopped it.
+priv fn end(kind: str, reply: str, mut out: Vec<app.types.StreamEvent>) {
+    let whole = kind == "response.completed"
+    if whole || kind == "response.incomplete" {
+        let used = app.json.raw_at(reply, "usage")
         out.push(.Used(app.types.Usage {
-            input: app.json.num_at(usage, "input_tokens") ?? 0,
-            output: app.json.num_at(usage, "output_tokens") ?? 0,
-            cached: app.json.num_at(app.json.raw_at(usage, "input_tokens_details"), "cached_tokens") ?? 0,
+            input: app.json.num_at(used, "input_tokens") ?? 0,
+            output: app.json.num_at(used, "output_tokens") ?? 0,
+            cached: app.json.num_at(app.json.raw_at(used, "input_tokens_details"), "cached_tokens") ?? 0,
         }))
-        out.push(.Finish(if kind == "response.completed" { "stop" } else { "length" }))
-    } else if kind == "response.failed" || kind == "error" {
-        let err = app.json.raw_at(app.json.raw_at(raw, "response"), "error")
-        out.push(.Failed(app.json.text_at(err, "message") ?? (app.json.text_at(raw, "message") ?? "Provider request failed")))
+        let why = app.json.text_at(app.json.raw_at(reply, "incomplete_details"), "reason") ?? ""
+        out.push(.Finish(if whole { "stop" } else if why == "content_filter" { why } else { "length" }))
+    } else if kind == "error" || kind == "response.failed" {
+        let e = app.json.raw_at(reply, "error")
+        if !app.json.is_object(e) { e = reply.clone() }
+        let limit = (app.json.text_at(e, "code") ?? "").contains(app.stream.PLAN_LIMIT)
+        out.push(.Failed(if limit { app.chatgpt.LIMIT.clone() } else { app.json.text_at(e, "message") ?? app.json.text_at(e, "code") ?? "The model's server failed" }))
     }
 }

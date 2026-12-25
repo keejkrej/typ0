@@ -2,15 +2,33 @@
 /// every other id goes to the gateway.
 namespace app.providers
 
-priv const NAMES: [str; 8] = ["ollama", "lmstudio", "llamacpp", "vllm", "openrouter", "groq", "openai", "deepseek"]
-priv const BASES: [str; 8] = [
-    "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1", "http://127.0.0.1:8000/v1",
-    "https://openrouter.ai/api/v1", "https://api.groq.com/openai/v1", "https://api.openai.com/v1", "https://api.deepseek.com/v1",
+/// Name, what people call it, address, the variable with its key, how its keys begin, and the page that makes them. All of it is from the
+/// documentation of each; Google and xAI answer a wrong key with 400, and Anthropic's address caches no prompts and shows no thoughts.
+priv const KNOWN: [str; 13] = [
+    "openai|OpenAI|https://api.openai.com/v1|OPENAI_API_KEY|sk-proj-|platform.openai.com/api-keys",
+    "anthropic|Anthropic|https://api.anthropic.com/v1|ANTHROPIC_API_KEY|sk-ant-|platform.claude.com/keys/api-keys",
+    "google|Google Gemini|https://generativelanguage.googleapis.com/v1beta/openai|GEMINI_API_KEY|AIza|aistudio.google.com/apikey",
+    "xai|xAI|https://api.grok.com/v1|XAI_API_KEY|xai-|console.x.ai",
+    "deepseek|DeepSeek|https://api.deepseek.com|DEEPSEEK_API_KEY||platform.deepseek.com/api_keys",
+    "mistral|Mistral|https://api.mistral.ai/v1|MISTRAL_API_KEY||console.mistral.ai/api-keys",
+    "chatgpt|ChatGPT||||",
+    "openrouter|OpenRouter|https://openrouter.ai/api/v1|OPENROUTER_API_KEY|sk-or-|openrouter.ai/settings/keys",
+    "groq|Groq|https://api.groq.com/openai/v1|GROQ_API_KEY|gsk_|console.groq.com/keys",
+    "ollama|Ollama|http://127.0.0.1:11434/v1|||",
+    "lmstudio|LM Studio|http://127.0.0.1:1234/v1|||",
+    "llamacpp|llama.cpp|http://127.0.0.1:8080/v1|||",
+    "vllm|vLLM|http://127.0.0.1:8000/v1|||",
 ]
-priv const KEYS: [str; 8] = ["", "", "", "", "OPENROUTER_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"]
-/// The gateway has models of the names from here on, so these count only when the config file has them.
-priv const SHARED: u64 = 6
-priv const LOCAL: u64 = 4
+priv const TITLE: u64 = 1
+priv const BASE: u64 = 2
+priv const VARIABLE: u64 = 3
+priv const PREFIX: u64 = 4
+priv const PAGE: u64 = 5
+/// The gateway has models of the names before this one, so these count only when the config file has them.
+priv const OWN_NAMES: u64 = 6
+/// From here on they run on this computer. The list of /login shows two of them.
+priv const LOCAL: u64 = 9
+priv const LISTED: u64 = 11
 
 priv fn subscription(name: str) -> bool { name == "codex" || name == "claude-agent" }
 
@@ -24,6 +42,10 @@ pub struct Route {
     pub key: str = ""
     /// "Name: value\n" lines from the config file.
     pub headers: str = ""
+    /// It speaks the Responses API, not Chat Completions.
+    pub responses: bool = false
+    /// The server has refused `key`, which is the token of an account.
+    pub refused: bool = false
     /// 0 when the config file does not say.
     pub context: u64 = 0
     /// Why no request can go out, "" when one can. With a `base` it is the key that is missing.
@@ -35,6 +57,17 @@ pub const GATEWAY: str = "The gateway"
 pub fn Route.who(r: Route) -> str { if r.name.is_empty() { GATEWAY.clone() } else { r.name.clone() } }
 
 pub fn Route.is_openrouter(r: Route) -> bool { r.base.starts_with("https://openrouter.ai/") }
+
+/// What its requests look like; `bare` after it has refused one.
+pub fn Route.dialect(r: Route, bare: bool) -> app.request.Dialect {
+    if r.name.is_empty() { .Gateway } else if bare { .Bare } else if r.is_openrouter() { .OpenRouter }
+        else if r.name == "google" { .Google } else if r.name == "mistral" { .Mistral } else { .OpenAi }
+}
+
+/// Opens a request to this server. An account may have to renew its token first.
+pub fn Route.open(r: Route, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if r.name == app.chatgpt.NAME { app.chatgpt.open(r.key, r.refused, url, headers, body) } else { app.net.open(url, headers, body) }
+}
 
 /// `text` without the secrets that went out with the request: a server may repeat them in an error.
 pub fn Route.redact(r: Route, move text: str) -> str {
@@ -48,21 +81,37 @@ pub fn Route.redact(r: Route, move text: str) -> str {
 }
 
 priv fn known_index(name: str) -> u64 {
-    for i in 0..NAMES.len() {
-        if name == NAMES[i] { return i }
+    for i in 0..KNOWN.len() {
+        if KNOWN[i].starts_with("$name|") { return i }
     }
-    NAMES.len()
+    KNOWN.len()
 }
+
+/// Column `k` of a known provider, "" for others.
+priv fn known(i: u64, k: u64) -> str { if i < KNOWN.len() { KNOWN[i].split("|")[k].clone() } else { "" } }
+
+/// What people call the provider, and the page that makes its keys, "" when there is none.
+pub fn title(name: str) -> str {
+    let i = known_index(name)
+    if name.is_empty() { "Vercel AI Gateway" } else if i < KNOWN.len() { known(i, TITLE) } else { name.clone() }
+}
+pub fn page(name: str) -> str { known(known_index(name), PAGE) }
+
+pub fn is_known(name: str) -> bool { known_index(name) < KNOWN.len() }
+pub fn is_local(name: str) -> bool { is_known(name) && known_index(name) >= LOCAL }
 
 /// The provider a model id names, "" for the gateway.
 pub fn name_of(c: app.config.Config, id: str) -> str {
     let at = id.find("/") ?? return ""
     let name: str = id[0..at].clone()
-    if subscription(name) || known_index(name) < SHARED || (!c.providers.is_empty() && app.json.is_object(app.json.raw_at(c.providers, name))) { name } else { "" }
+    let i = known_index(name)
+    if subscription(name) || (i >= OWN_NAMES && i < KNOWN.len()) || has_entry(c, name) { name } else { "" }
 }
 
-/// Every provider worth asking for models: configured servers, the active local server and providers with keys.
-pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
+pub fn has_entry(c: app.config.Config, name: str) -> bool { !c.providers.is_empty() && app.json.is_object(app.json.raw_at(c.providers, name)) }
+
+/// The names in the config file.
+priv fn own_names(c: app.config.Config) -> Vec<str> {
     let out: Vec<str> = []
     let bytes: [u8] = c.providers
     let pos: u64 = 0
@@ -71,15 +120,28 @@ pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
         pos = step.1
         if app.json.string_span(bytes, f.key_start, f.key_end) is .Some(name) { out.push(name) }
     }
-    for i in 0..SHARED {
-        let usable = if i < LOCAL { c.model.starts_with("${NAMES[i]}/") } else { std.sys.Env.var_non_empty(KEYS[i]) is .Some(_) }
-        if usable && !out.contains(NAMES[i]) { out.push(NAMES[i].clone()) }
+    out
+}
+
+/// Every provider worth asking for models: those of the config file, the local servers, and the known ones with a key.
+pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
+    let out = own_names(c)
+    for i in OWN_NAMES..KNOWN.len() {
+        let name = known(i, 0)
+        if (i >= LOCAL || name == app.chatgpt.NAME || std.sys.Env.var_non_empty(known(i, VARIABLE)) is .Some(_)) && !out.contains(name) { out.push(name) }
     }
     out
 }
 
+/// The list of /login: the known providers that take a key and the servers of the config file.
+pub fn choices(c: app.config.Config) -> Vec<str> {
+    let out = [known(i, 0) for i in 0..LISTED if known(i, 0) != app.chatgpt.NAME]
+    for name in move own_names(c) { if !out.contains(name) { out.push(name) } }
+    out
+}
+
 /// `text`, or the environment variable that it names as "$NAME".
-priv fn secret(text: str) -> str needs { std.sys.Env } {
+pub fn secret(text: str) -> str needs { std.sys.Env } {
     if text.starts_with("$$") { std.sys.Env.var_non_empty(text[1..].clone()) ?? "" } else { text.clone() }
 }
 
@@ -98,7 +160,7 @@ priv fn read_headers(raw: str) -> str needs { std.sys.Env } {
 }
 
 /// Where a request for model `id` goes.
-pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
+pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Fs, std.sys.Env } {
     let name = name_of(c, id)
     if name.is_empty() {
         let problem = if c.key.is_empty() && c.base == app.config.GATEWAY {
@@ -108,28 +170,37 @@ pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
         } else { "" }
         return Route { model: id.clone(), base: c.base.clone(), key: c.key.clone(), problem: problem }
     }
-    let r = Route { model: id[name.len() + 1..].clone() }
-    if subscription(name) && !app.json.is_object(app.json.raw_at(c.providers, name)) {
-        r.name = name
-        r.context = 100000
-        if r.name == "codex" {
-            r.base = "https://chatgpt.com/backend-api/codex"
-            if r.model == "default" { r.model = "gpt-6.2-sol" }
-        }
-        r.client = true
+    let r = server(c, name)
+    r.model = id[name.len() + 1..].clone()
+    if r.client {
+        if r.name == "codex" && r.model == "default" { r.model = "gpt-6.2-sol" }
         if r.model.is_empty() || r.model.starts_with("-") || app.request.has_line_break(r.model) {
             r.problem = "Choose a model after the provider slash."
         }
+    }
+    r
+}
+
+/// The server of a provider, whether the config file has it or not.
+pub fn server(c: app.config.Config, name: str) -> Route needs { std.sys.Fs, std.sys.Env } {
+    if name == app.chatgpt.NAME { return app.chatgpt.server() }
+    let r = Route { name: name.clone() }
+    if subscription(name) && !has_entry(c, name) {
+        r.client = true
+        r.context = 100000
+        r.responses = true
+        if name == "codex" { r.base = "https://chatgpt.com/backend-api/codex" }
         return r
     }
     let at = known_index(name)
     let entry = app.json.raw_at(c.providers, name)
-    let base = app.json.text_at(entry, "base_url") ?? (if at < BASES.len() { BASES[at].clone() } else { "" })
-    let env: str = if at < KEYS.len() { KEYS[at].clone() } else { "" }
+    let base = app.json.text_at(entry, "base_url") ?? known(at, BASE)
+    let env = known(at, VARIABLE)
     let saved = app.json.text_at(entry, "api_key") ?? ""
     if saved.starts_with("$$") { env = saved[1..].clone() }
     r.key = if saved.is_empty() { std.sys.Env.var_non_empty(env) ?? "" } else { secret(saved) }
     r.headers = read_headers(app.json.raw_at(entry, "headers"))
+    if name == "anthropic" { r.headers.push("anthropic-version: 2023-06-01\n") }
     r.context = app.json.num_at(entry, "context") ?? 0
     match app.config.normalize_base(base) {
         .Some(b) => { r.base = b }
@@ -138,17 +209,57 @@ pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
     if r.key.is_empty() && !env.is_empty() && r.problem.is_empty() {
         r.problem = "No API key for $name. Run /login $name to save one or set $env."
     }
-    r.name = name
+    // OpenAI's newest models have tools only there.
+    r.responses = r.base == known(known_index("openai"), BASE) || (app.json.text_at(entry, "api") ?? "") == "responses"
     r
 }
 
-/// The known provider whose key `variable` holds, or "".
-pub fn of_variable(variable: str) -> str {
-    for i in LOCAL..NAMES.len() { if variable.ends_with(KEYS[i]) { return NAMES[i].clone() } }
-    ""
+/// The variable with the key of a known provider that is set, as the config file names it: "$NAME".
+pub fn variable(name: str) -> str needs { std.sys.Env } {
+    let env = known(known_index(name), VARIABLE)
+    if !env.is_empty() && std.sys.Env.var_non_empty(env) is .Some(_) { "$$$env" } else { "" }
+}
+
+/// The known provider that a key belongs to by the name of its variable or by its first letters, "" for the gateway.
+pub fn owner(variable: str, key: str) -> Option<str> {
+    if variable.ends_with("GATEWAY_API_KEY") || key.starts_with("vck_") { return .Some("") }
+    for i in 0..LOCAL {
+        let prefix = known(i, PREFIX)
+        let env = known(i, VARIABLE)
+        if (!env.is_empty() && variable.ends_with(env)) || (!prefix.is_empty() && key.starts_with(prefix)) { return .Some(known(i, 0)) }
+    }
+    .None
 }
 
 /// True when `word` can take a key by its name.
-pub fn is_name(c: app.config.Config, word: str) -> bool {
-    known_index(word) < NAMES.len() || (!c.providers.is_empty() && !app.json.raw_at(c.providers, word).is_empty())
+pub fn is_name(c: app.config.Config, word: str) -> bool { !word.is_empty() && (is_known(word) || has_entry(c, word)) }
+
+/// `base` as the address of a new server, with the "/v1" that nearly all of them have when it names only a host.
+pub fn address(base: str) -> Option<str> {
+    let out = app.config.normalize_base(base) ?? return .None
+    if out.split("/").len() == 3 { out.push("/v1") }
+    .Some(out)
+}
+
+/// A name for the server at `base`: "llm.example.com" is "example"; a number or a single word is itself.
+pub fn name_for(base: str) -> str {
+    let host = base.split("/")[2].split(":")[0].clone()
+    let parts = host.split(".")
+    let n = parts.len()
+    if n > 1 && !std.text.is_ascii_digit(host.byte(host.len() - 1)) { parts[n - 2].clone() } else { host }
+}
+
+/// Whether `name` can be that of a server of the user: a key in the environment would go to the wrong place under a known name.
+pub fn is_free(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    !name.is_empty() && !is_known(name) && !subscription(name) && name != "vercel" && name != "ai-gateway"
+}
+
+/// The known provider at this address, "" for none.
+pub fn at_address(base: str) -> str {
+    for i in 0..KNOWN.len() { if known(i, BASE) == base { return known(i, 0) } }
+    ""
 }

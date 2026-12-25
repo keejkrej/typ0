@@ -402,7 +402,11 @@ priv fn get(l: Log, name: str) -> Option<Vec<u8>> needs { app.sys.C } {
 }
 
 priv fn name_of(data: [u8]) -> str {
-    "${std.text.fmt_hex_u64(std.hash.wyhash(data, 0), 16)}-${data.len()}"
+    let out = std.bytes.Bytes.new()
+    out.push_hex(std.hash.wyhash(data, 0), 16, .Lower)
+    out.push_byte('-')
+    out.push_u64(data.len())
+    out.into_str_lossy()
 }
 
 /// Files whose name says that they hold a secret: the permission check asks for these wherever they are.

@@ -23,7 +23,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "d063f141d92a8dfa";
+const char digest[] __asm__("blood$digest") = "dc9c550e279dfe33";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -326,6 +326,17 @@ static bool same(Text a, Text b) { return a.len == b.len && !memcmp(a.at, b.at, 
 STD(bool, str_same, "Eq_for_str", LENT const Buf *a, LENT const Buf *b) { return same(text_of(a), text_of(b)); }
 
 STD(bool, bytes_same, "bytes.eq", LENT const u8 *a, u64 n, LENT const u8 *b, u64 m) { return same((Text){a, n}, (Text){b, m}); }
+STD(bool, items_same, "slice_eq_nonempty_acb5a573", LENT const u8 *a, u64 n, LENT const u8 *b, u64 m) { return same((Text){a, n}, (Text){b, m}); }
+
+static u8 lower(u8 c) { return c >= 'A' && c <= 'Z' ? c | 32 : c; }
+
+STD(bool, letters_same, "bytes.eq_ignore_ascii_case", LENT const u8 *at, u64 len, u64 from, u64 to, LENT const Buf *what) {
+    Text t = text_of(what);
+    if (from > to || to > len) TRAP();
+    if (to - from != t.len) return false;
+    for (u64 i = 0; i < t.len; i++) if (lower(at[from + i]) != lower(t.at[i])) return false;
+    return true;
+}
 
 static int order(Text a, Text b) {
     int c = memcmp(a.at, b.at, a.len < b.len ? a.len : b.len);
@@ -429,7 +440,7 @@ STD(void, str_lower, "text.ascii_lower_str", Buf *out, LENT const Buf *s) {
     Text t = text_of(s);
     Bytes b = {0, 0, 0, 0};
     add(&b, t.at, t.len);
-    for (u64 i = 0; i < t.len; i++) if (b.at[i] >= 'A' && b.at[i] <= 'Z') b.at[i] |= 32;
+    for (u64 i = 0; i < t.len; i++) b.at[i] = lower(b.at[i]);
     into_str(out, &b);
 }
 
@@ -946,6 +957,26 @@ static int remove_at(Text path) {
 STD(void, fs_remove, "sys.SystemFs_75694dd8", Result *out, LENT const Buf *path) { fail(out, remove_at(text_of(path)), path); }
 STD(void, fs_make_dir, "sys.SystemFs_e139afb6", Result *out, LENT const Buf *path, int mode) { fail(out, ON_PATH(text_of(path), mkdir(name, mode)), path); }
 
+static int rename_to(Text from, Text to) {
+    const char *old = c_path(from), *new = old ? c_path(to) : 0;
+    return new ? CODE(rename(old, new)) : errno;
+}
+
+STD(void, fs_rename, "sys.SystemFs_999e6595", Result *out, LENT const Buf *from, LENT const Buf *to) { fail(out, rename_to(text_of(from), text_of(to)), from); }
+
+typedef struct { u8 how; int64_t at; } When;  // 0: leave it, 1: now, 2: at so many nanoseconds
+
+static struct timespec time_of(const When *w) {
+    int64_t second = 1000000000, rest = w->at % second;
+    if (w->how != 2) return (struct timespec){0, w->how ? UTIME_NOW : UTIME_OMIT};
+    return (struct timespec){w->at / second - (rest < 0), rest < 0 ? rest + second : rest};
+}
+
+STD(void, fs_set_times, "sys.SystemFs_699d850a", Result *out, LENT const Buf *path, LENT const When *read, LENT const When *changed) {
+    struct timespec times[2] = {time_of(read), time_of(changed)};
+    fail(out, ON_PATH(text_of(path), utimensat(AT_FDCWD, name, times, 0)), path);
+}
+
 // mkdir -p; a link in the way counts as a folder.
 STD(void, fs_make_dirs, "sys.SystemFs_b8a0b028", Result *out, LENT const Buf *path) {
     Text t = text_of(path);
@@ -1089,10 +1120,7 @@ STD(void, staged_drop, "sys.AtomicFile.abort", LENT Staged *f) {
 
 STD(void, staged_commit, "sys.AtomicFile.commit", Result *out, LENT Staged *f) {
     int code = close(f->fd) ? errno : 0;
-    if (!code) {
-        const char *from = c_path(text_of(&f->temp)), *to = c_path(text_of(&f->target));
-        code = from && to ? CODE(rename(from, to)) : errno;
-    }
+    if (!code) code = rename_to(text_of(&f->temp), text_of(&f->target));
     fail(out, code, &f->target);
     staged_end(f, !code);
 }
@@ -1126,6 +1154,13 @@ STD(void, box_lend, "rt.hot_slot_lease_idle_scoped", Three *out, u64 box) {
     *state = BOX_LENT;
     *out = (Three){box, box, 0};
 }
+
+STD(u64, box_claim, "rt.hot_slot_claim", u64 box, u64 state) {
+    if (((u64 *)box)[1] != state) TRAP();
+    return box;
+}
+STD(void, box_taken, "rt.hot_slot_mark_taken", u64 box) { ((u64 *)box)[1] = BOX_LENT; }
+STD(void, box_put, "rt.hot_slot_finish_put", u64 box) { ((u64 *)box)[1] = BOX_FREE; }
 
 STD(bool, box_lent, "rt.hot_slot_leased_ok", u64 box) { return ((u64 *)box)[1] == BOX_LENT; }
 STD(void, box_back, "rt.hot_slot_unclaim_leased", u64 box) { ((u64 *)box)[1] = BOX_FREE; }

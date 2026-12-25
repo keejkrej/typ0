@@ -331,41 +331,41 @@ priv fn as_file(m: app.types.Media, eyes: Eyes) -> bool {
     eyes.files && m.size <= (if m.w == 0 { FIT_BYTES } else { PDF_BYTES }) && m.w <= PDF_PAGES
 }
 
-/// Appends the pictures of a message as content parts, each with a comma after it.
-pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes) needs { std.sys.Fs, std.sys.Env } {
+/// Appends the pictures of a message as content parts, each with a comma after it. The Responses API has its own names for them.
+pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes, responses: bool) needs { std.sys.Fs, std.sys.Env } {
     for p in m.media {
         let name = if p.label.is_empty() { "[${p.name}]" } else { p.label.clone() }
         if !p.gone.is_empty() {
-            push_text(mut out, "$name ${p.gone}")
+            push_text(mut out, "$name ${p.gone}", responses)
             continue
         }
         let pdf = is_pdf(p)
         if pdf && !as_file(p, eyes) {
-            push_text(mut out, pdf_text(p, name, eyes))
+            push_text(mut out, pdf_text(p, name, eyes), responses)
             continue
         }
         if !pdf && !eyes.vision {
-            push_text(mut out, "$name This model cannot see pictures.${if eyes.other.is_empty() { "" } else { " ${eyes.other} can." }}")
+            push_text(mut out, "$name This model cannot see pictures.${if eyes.other.is_empty() { "" } else { " ${eyes.other} can." }}", responses)
             continue
         }
         let data: Vec<u8> = std.sys.Fs.read(kept(p.file, if p.fit == 2 { ".fit" } else { "" })) ?? []
         let kind = kind_of(data)
         if kind.is_empty() {
-            push_text(mut out, "$name It is no longer on this computer.")
+            push_text(mut out, "$name It is no longer on this computer.", responses)
             continue
         }
-        if m.media.len() > 1 { push_text(mut out, name) }
+        if m.media.len() > 1 { push_text(mut out, name, responses) }
         if pdf {
-            out.push_str("{\"type\":\"file\",\"file\":{\"filename\":")
+            out.push_str(if responses { "{\"type\":\"input_file\",\"filename\":" } else { "{\"type\":\"file\",\"file\":{\"filename\":" })
             app.json.quote(mut out, p.name)
             out.push_str(",\"file_data\":\"data:application/pdf;base64,")
         } else {
-            out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/")
+            out.push_str(if responses { "{\"type\":\"input_image\",\"image_url\":\"data:image/" } else { "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/" })
             out.push_str(kind)
             out.push_str(";base64,")
         }
         push_base64(mut out, data)
-        out.push_str("\"}},")
+        out.push_str(if responses { "\"}," } else { "\"}}," })
     }
 }
 
@@ -391,8 +391,8 @@ pub fn part_bytes(m: app.types.Msg) -> u64 {
     n
 }
 
-priv fn push_text(mut out: std.bytes.Bytes, text: str) {
-    out.push_str("{\"type\":\"text\",\"text\":")
+priv fn push_text(mut out: std.bytes.Bytes, text: str, responses: bool) {
+    out.push_str(if responses { "{\"type\":\"input_text\",\"text\":" } else { "{\"type\":\"text\",\"text\":" })
     app.json.quote(mut out, text)
     out.push_str("},")
 }
@@ -417,7 +417,7 @@ priv fn pdf_text(p: app.types.Media, name: str, eyes: Eyes) -> str needs { std.s
 
 /// The work that must end before a request with pictures can go out: the model list, once per model, then shrinking.
 pub struct Prep {
-    net: i32 = -1
+    net: app.net.Call = app.net.none()
     proc: i32 = -1
     until: u64 = 0
     tried: bool = false
@@ -425,7 +425,7 @@ pub struct Prep {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-pub fn Prep.busy(p: Prep) -> bool { p.net >= 0 || p.proc >= 0 }
+pub fn Prep.busy(p: Prep) -> bool { p.net.is_open() || p.proc >= 0 }
 
 /// Starts the next piece of work. False when everything is ready.
 pub fn Prep.start(mut p: Prep, mut msgs: Vec<app.types.Msg>, mut eyes: Eyes, cfg: app.config.Config) -> bool
@@ -438,9 +438,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         // A server that says nothing about the model gets the pictures; it can still refuse them.
         eyes.vision = !route.client && !route.name.is_empty()
         p.provider = route.name.clone()
-        if !route.client && route.problem.is_empty() { p.net = app.sys.C.net_open("${route.base}/models", "${app.request.headers(route.key)}${route.headers}", p.body) }
+        if !route.client && route.problem.is_empty() { p.net = route.open("${route.base}/models", "${app.request.headers(route.key)}${route.headers}", std.bytes.Bytes.new()) }
         p.until = std.u64.saturating_add(now, NET_MS)
-        if p.net >= 0 { return true }
+        if p.net.is_open() { return true }
     }
     let command = wanted(mut msgs, eyes, p.tried)
     p.tried = false
@@ -491,14 +491,14 @@ pub fn Prep.poll(mut p: Prep, mut eyes: Eyes) -> bool needs { app.sys.C } {
         p.stop()
         return true
     }
-    if p.net < 0 { return true }
+    if !p.net.is_open() { return true }
     let n: i64 = 1
     while n > 0 {
-        n = app.sys.C.net_read(p.net, mut buf)
+        n = p.net.read(mut buf)
         if n > 0 { p.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
     }
-    if n == 0 && !late && app.sys.C.net_status(p.net) >= 0 { return false }
-    if app.sys.C.net_status(p.net) == 200 {
+    if n == 0 && !late && p.net.status() >= 0 { return false }
+    if p.net.status() == 200 {
         let list = app.models.parse(p.body.view_of(), p.provider)
         let listed = p.provider.is_empty()
         for m in list { if m.id == eyes.model { listed = true } }
@@ -509,12 +509,11 @@ pub fn Prep.poll(mut p: Prep, mut eyes: Eyes) -> bool needs { app.sys.C } {
 }
 
 pub fn Prep.stop(mut p: Prep) needs { app.sys.C } {
-    if p.net >= 0 { app.sys.C.net_close(p.net) }
+    if p.net.is_open() { p.net.close() }
     if p.proc >= 0 {
         app.sys.C.proc_kill(p.proc)
         app.sys.C.proc_close(p.proc)
     }
-    p.net = -1
     p.proc = -1
     p.body = std.bytes.Bytes.new()
 }

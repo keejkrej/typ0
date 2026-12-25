@@ -65,6 +65,15 @@ pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env
     write_field("providers", text)
 }
 
+/// Stores a server of the user: nothing of another one that had its name stays, least of all a key.
+pub fn save_server(name: str, base: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let all = file_config().providers
+    if all.is_empty() { all = "{}" }
+    let entry = "{\"base_url\":${app.json.quoted(base)}${if key.is_empty() { "" } else { ",\"api_key\":${app.json.quoted(key)}" }}}"
+    let .Some(text) = app.json.with_field(all, name, entry) else { return false }
+    write_field("providers", text)
+}
+
 /// Sets the key to its JSON text; "" removes it.
 @inline(never)
 priv fn write_field(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {

@@ -1,0 +1,132 @@
+/// A request and its answer. libcurl does it, or on macOS src/wire.blood.
+namespace app.net
+
+/// Has to be closed in the end.
+pub struct Call {
+    /// Of the request at libcurl, -1 without one.
+    priv h: i32 = -1
+    /// The box with the exchange that takes its place on macOS, 0 without one. In a field it would be a burden on Linux too, where none is ever
+    /// made and nothing of src/wire.blood is in the program.
+    priv own: u64 = 0
+    /// What follows this one, which only gets a new token for it. None or one.
+    priv next: Vec<app.chatgpt.Renewal> = []
+}
+
+/// No request, for where there may be one later.
+pub fn none() -> Call { Call {} }
+
+/// With a body it is a POST, without one a GET.
+pub fn open(url: str, headers: str, move body: std.bytes.Bytes) -> Call needs { app.sys.C } {
+    if std.os.macos() && app.sys.C.wire_on() == 1 { return Call { own: std.hot.box_new(app.wire.open(url, headers, move body)) } }
+    Call { h: app.sys.C.net_open(url, headers, body) }
+}
+
+/// The request in `next`, once its account has a new token, which `first` brings.
+pub fn after(move first: Call, move next: app.chatgpt.Renewal) -> Call {
+    first.next.push(next)
+    first
+}
+
+/// Takes in the answer about the token. True when the request itself is on its way.
+@inline(never)
+priv fn Call.renew(mut c: Call) -> bool needs { app.sys.C } {
+    let r = c.next.pop() ?? return true
+    if r.why.is_empty() {
+        let status = r.read(mut c)
+        if status is .Some(n) {
+            let why = c.error()
+            c.close()
+            if r.done(n, why) {
+                c = open(r.url, r.headers, std.mem.replace(mut r.body, std.bytes.Bytes.new()))
+                return true
+            }
+        }
+    }
+    c.next.push(r)
+    false
+}
+
+/// Makes ready for a request to the server of `url`: connects, or with `connect` false perhaps only loads libcurl.
+pub fn warm(url: str, connect: bool) needs { app.sys.C } {
+    if std.os.macos() && app.sys.C.wire_on() == 1 && app.wire.ahead(url) { return }
+    app.sys.C.net_warm(if connect { url } else { "" })
+}
+
+pub fn Call.is_open(c: Call) -> bool { c.h >= 0 || c.own != 0 || !c.next.is_empty() }
+
+/// 0 until the head of the answer is here, -1 when something went wrong, then `error` says what.
+pub fn Call.status(mut c: Call) -> i32 needs { app.sys.C } {
+    if !c.next.is_empty() && !c.renew() { return if c.error().is_empty() { 0 } else { -1 } }
+    if !std.os.macos() || c.own == 0 { return app.sys.C.net_status(c.h) }
+    let x = std.hot.box_take<app.wire.Exchange>(c.own)
+    let status = x.status()
+    std.hot.box_put(c.own, move x)
+    status
+}
+
+/// Bytes of the body into `out`: 0 when there are none now, -1 at the end. Then `status` tells whether that was the whole of it.
+pub fn Call.read(mut c: Call, mut out: [u8]) -> i64 needs { app.sys.C } {
+    if !c.next.is_empty() && !c.renew() { return if c.error().is_empty() { 0 } else { -1 } }
+    if !std.os.macos() || c.own == 0 { return app.sys.C.net_read(c.h, mut out) }
+    let x = std.hot.box_take<app.wire.Exchange>(c.own)
+    let n = x.read(mut out)
+    std.hot.box_put(c.own, move x)
+    n
+}
+
+/// Seconds the server asked to wait, 0 when it did not.
+pub fn Call.retry_after(c: Call) -> u64 needs { app.sys.C } {
+    if !std.os.macos() || c.own == 0 { return app.sys.C.net_retry_after(c.h).to_u64() }
+    std.hot.with_box_mut<app.wire.Exchange, u64>(c.own) { x => x.retry_after() }
+}
+
+/// What went wrong, or "".
+pub fn Call.error(c: Call) -> str needs { app.sys.C } {
+    if !c.next.is_empty() { return c.next[0].why.clone() }
+    if !std.os.macos() || c.own == 0 { return curl_error(c.h) }
+    std.hot.with_box_mut<app.wire.Exchange, str>(c.own) { x => x.error() }
+}
+
+pub fn curl_error(h: i32) -> str needs { app.sys.C } {
+    let buf: [u8; 256] = [0; 256]
+    let n = app.sys.C.net_error(h, mut buf)
+    std.text.from_utf8_lossy(buf[0..n.to_u64()])
+}
+
+/// Nothing more will come, not even an event: a host can refuse while the connection is still being opened.
+pub fn Call.has_failed(c: Call) -> bool {
+    if !c.next.is_empty() && !c.next[0].why.is_empty() { return true }
+    std.os.macos() && c.own != 0 && std.hot.with_box_mut<app.wire.Exchange, bool>(c.own) { x => x.has_failed() }
+}
+
+/// It failed because the connection had died while nobody used it: a new one will do, at once.
+pub fn Call.was_stale(c: Call) -> bool {
+    std.os.macos() && c.own != 0 && std.hot.with_box_mut<app.wire.Exchange, bool>(c.own) { x => x.stale }
+}
+
+/// How the request went, for the doctor.
+pub fn Call.way(c: Call) -> str needs { app.sys.C } {
+    if !std.os.macos() { return "" }
+    let detour = if c.own == 0 { app.wire.reason(-1) } else { std.hot.with_box_mut<app.wire.Exchange, str>(c.own) { x => x.detour.clone() } }
+    if !detour.is_empty() { return "through libcurl: $detour" }
+    let last = app.wire.reason(-1)
+    "own connections${if last.is_empty() { "" } else { ", others through libcurl: $last" }}"
+}
+
+/// Ends it, wherever it is.
+pub fn Call.close(mut c: Call) needs { app.sys.C } {
+    let next = std.mem.take(mut c.next)
+    for r in mut next {
+        // A new token that is on its way is waited for, 2 seconds at most: the old one may be used up by now.
+        let until = app.sys.C.now_ms() + 2000
+        while r.why.is_empty() && app.sys.C.now_ms() < until {
+            if r.read(mut c) is .Some(n) { let _ = r.done(n, "") } else { let _ = app.sys.C.wait(50) }
+        }
+        r.stop()
+    }
+    if std.os.macos() && c.own != 0 {
+        let x = std.hot.box_into_inner<app.wire.Exchange>(c.own)
+        x.close()
+    } else { app.sys.C.net_close(c.h) }
+    c = Call {}
+}

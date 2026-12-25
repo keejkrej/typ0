@@ -6,9 +6,9 @@
 namespace order
 
 /// Shared machine code says that two functions are alike only while it is rare.
-const COMMON: u64 = 60
+const COMMON: u64 = 1000
 /// How many of the functions placed last attract the next one.
-const NEIGHBORS: u64 = 6
+const NEIGHBORS: u64 = 16
 
 struct Unsupported {}
 

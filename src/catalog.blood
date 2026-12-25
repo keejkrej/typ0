@@ -11,11 +11,11 @@ priv const LOCAL_MS: u64 = 700
 pub struct Source {
     name: str
     base: str
-    handle: i32
+    pub net: app.net.Call = app.net.none()
     deadline: u64
     /// Asks for the context that Ollama gave to its running models.
     running: bool = false
-    sdk: bool = false
+    sdk: i32 = -1
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -32,13 +32,13 @@ pub struct Catalog {
 pub fn Catalog.busy(c: Catalog) -> bool { c.sources.len() > 0 }
 
 /// Asks for the list of the server behind the model in use.
-pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let r = app.providers.route(cfg, cfg.model)
     ask(mut c, r)
 }
 
 /// Asks every server: again when it is local, because its models come and go.
-pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
+pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     c.failed.clear()
     subscriptions(mut c, cfg)
     for name in app.providers.names(cfg) {
@@ -67,12 +67,12 @@ priv fn subscriptions(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C,
         for alias in ["default", "sonnet", "opus", "haiku"] {
             add_subscription(mut c, "claude-agent/$alias", claude.context)
         }
-        for s in c.sources { if s.sdk { return } }
+        for s in c.sources { if s.sdk >= 0 { return } }
         if !(std.sys.Fs.exists(app.home.path("sdk/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs")) ?? false) { return }
         let h = app.subscription.spawn(true)
         if h >= 0 {
             app.sys.C.mcp_watch(1)
-            c.sources.push(Source { name: claude.name.clone(), base: "", handle: h, sdk: true, deadline: app.sys.C.now_ms() + SLOW_MS })
+            c.sources.push(Source { name: claude.name.clone(), base: "", sdk: h, deadline: app.sys.C.now_ms() + SLOW_MS })
         }
     }
 }
@@ -162,27 +162,30 @@ priv fn take_codex(mut c: Catalog, body: [u8]) {
 }
 
 /// Asks Ollama how much context the running model has: it cuts what does not fit without a word.
-pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
+pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if r.name != "ollama" || !r.base.ends_with("/v1") { return }
     open(mut c, r, "${r.base[0..r.base.len() - 3]}/api/ps", true)
 }
 
-priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
-    if r.client || !r.problem.is_empty() || r.base.is_empty() || c.loaded.contains(r.name) { return }
+priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if r.client || r.base.is_empty() || c.loaded.contains(r.name) || (!r.problem.is_empty() && !r.name.is_empty()) { return }
     for s in c.sources { if s.name == r.name { return } }
-    // Only its own list tells the context of LM Studio's models.
-    let path = if r.name == "lmstudio" && r.base.ends_with("/v1") { "${r.base[0..r.base.len() - 3]}/api/v0/models" } else { "${r.base}/models" }
-    open(mut c, r, path, false)
+    open(mut c, r, list_url(r), false)
 }
 
-pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C } {
+/// Where the server lists its models.
+pub fn list_url(r: app.providers.Route) -> str {
+    // Only its own list tells the context of LM Studio's models.
+    if r.name == "lmstudio" && r.base.ends_with("/v1") { return "${r.base[0..r.base.len() - 3]}/api/v0/models" }
+    "${r.base}/models${if r.name == "anthropic" { "?limit=1000" } else { "" }}"
+}
+
+pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let headers = "Accept: application/json\n${r.headers}"
     if !r.key.is_empty() { headers.push("Authorization: Bearer ${app.login.visible(r.key)}\n") }
-    let body = std.bytes.Bytes.new()
-    let handle = if r.client && r.key.is_empty() { -1 } else { app.sys.C.net_open(url, headers, body) }
     let wait = if is_local(r.base) { LOCAL_MS } else { SLOW_MS }
     c.sources.push(Source {
-        name: r.name.clone(), base: r.base.clone(), handle: handle, running: running,
+        name: r.name.clone(), base: r.base.clone(), net: if r.client && r.key.is_empty() { app.net.none() } else { r.open(url, headers, std.bytes.Bytes.new()) }, running: running,
         deadline: std.u64.saturating_add(app.sys.C.now_ms(), wait),
     })
 }
@@ -200,9 +203,9 @@ pub fn Catalog.poll(mut c: Catalog, cfg: app.config.Config) -> bool needs { app.
             continue
         }
         let s = c.sources.swap_remove(i) ?? return changed
-        close_source(s)
+        close_source(mut s)
         changed = true
-        if s.sdk {
+        if s.sdk >= 0 {
             if ok { take_claude(mut c, s.body.view_of()) }
             continue
         }
@@ -216,21 +219,21 @@ pub fn Catalog.timeout_ms(c: Catalog) -> i64 needs { app.sys.C } {
     let best: i64 = -1
     let now = app.sys.C.now_ms()
     for s in c.sources {
-        let left = s.deadline.saturating_sub(now).to_i64()
+        let left = if s.net.has_failed() { 0 } else { s.deadline.saturating_sub(now).to_i64() }
         if best < 0 || left < best { best = left }
     }
     best
 }
 
-priv fn close_source(s: Source) needs { app.sys.C } {
-    if s.sdk {
+priv fn close_source(mut s: Source) needs { app.sys.C } {
+    if s.sdk >= 0 {
         app.sys.C.mcp_watch(-1)
-        app.sys.C.mcp_close(s.handle)
-    } else { app.sys.C.net_close(s.handle) }
+        app.sys.C.mcp_close(s.sdk)
+    } else { s.net.close() }
 }
 
 pub fn Catalog.stop(mut c: Catalog) needs { app.sys.C } {
-    for s in c.sources { close_source(s) }
+    for s in mut c.sources { close_source(mut s) }
     c.sources.clear()
 }
 
@@ -246,12 +249,12 @@ pub fn Catalog.context_of(c: Catalog, id: str) -> u64 {
 
 /// None while the answer is on its way, then whether it is a good one.
 pub fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
-    let status = if s.sdk { 200 } else { app.sys.C.net_status(s.handle) }
+    let status = if s.sdk >= 0 { 200 } else { s.net.status() }
     if status != 0 && status != 200 { return .Some(false) }
     let buf: [u8; 8192] = [0; 8192]
     while status == 200 {
-        let n = if s.sdk { app.sys.C.mcp_read(s.handle, mut buf) } else { app.sys.C.net_read(s.handle, mut buf) }
-        if n < 0 { return .Some(s.sdk || app.sys.C.net_status(s.handle) == 200) }
+        let n = if s.sdk >= 0 { app.sys.C.mcp_read(s.sdk, mut buf) } else { s.net.read(mut buf) }
+        if n < 0 { return .Some(s.sdk >= 0 || s.net.status() == 200) }
         if n == 0 { break }
         if s.body.len() < MAX_BYTES { s.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
     }
@@ -259,7 +262,7 @@ pub fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
 }
 
 priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool) {
-    if s.name == "codex" && !app.json.is_object(app.json.raw_at(cfg.providers, s.name)) {
+    if s.name == "codex" && !app.providers.has_entry(cfg, s.name) {
         if ok { take_codex(mut c, s.body.view_of()) }
         return
     }
@@ -267,14 +270,22 @@ priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool)
         if s.name.is_empty() || !app.json.raw_at(cfg.providers, s.name).is_empty() { c.failed.push(s.name.clone()) }
         if s.name.is_empty() { return }
     }
-    let fresh = if ok { app.models.parse(s.body.view_of(), s.name) } else { [] }
+    c.put(cfg, s.name, if ok { app.models.parse(s.body.view_of(), s.name) } else { [] })
+    if ok && !is_local(s.base) { c.loaded.push(s.name.clone()) }
+}
+
+/// Asks the server again the next time: it may have another key now.
+pub fn Catalog.forget(mut c: Catalog, name: str) { c.loaded = [l.clone() for l in c.loaded if l != name] }
+
+/// These are the models of the provider now.
+pub fn Catalog.put(mut c: Catalog, cfg: app.config.Config, name: str, move fresh: Vec<app.types.Model>) {
     // What /api/ps told stays.
     for m in mut fresh { if m.context == 0 { m.context = c.context_of(m.id) } }
     let rest: Vec<app.types.Model> = []
     for m in move std.mem.take(mut c.models) {
-        if app.providers.name_of(cfg, m.id) != s.name { rest.push(m) }
+        if app.providers.name_of(cfg, m.id) != name { rest.push(m) }
     }
-    if s.name.is_empty() {
+    if name.is_empty() {
         // The user's own provider of the same name comes first.
         for m in move fresh { if app.providers.name_of(cfg, m.id).is_empty() { rest.push(m) } }
         c.models = rest
@@ -282,7 +293,6 @@ priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool)
         std.Vec.append_move(mut fresh, move rest)
         c.models = fresh
     }
-    if ok && !is_local(s.base) { c.loaded.push(s.name.clone()) }
 }
 
 priv fn take_context(mut c: Catalog, s: Source) {

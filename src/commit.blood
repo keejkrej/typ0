@@ -90,9 +90,9 @@ priv fn write(args: app.cli.Args, move cfg: app.config.Config, cwd: str, hook: b
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == app.config.GATEWAY && app.providers.name_of(cfg, cfg.model).is_empty() { cfg.model = MODEL }
     // With a model of the user's own server the diff goes there and nowhere else.
-    let problem = app.providers.route(cfg, cfg.model).problem
-    if !problem.is_empty() { return .Err(problem.replace("/login", "login").replace("/model", "--model")) }
-    app.sys.C.net_warm("")
+    let route = app.providers.route(cfg, cfg.model)
+    if !route.problem.is_empty() { return .Err(route.problem.replace("/login", "login").replace("/model", "--model")) }
+    app.net.warm(route.base, false)
     let script = FACTS.clone()
     if args.action is .Pr { script = "base=${app.command.word(args.into)} draft=${if args.draft { "draft" } else { "" }}\n${app.pr.FACTS}" }
     let parts = app.command.run("${app.sandbox.path_line(cwd)}$START$script$DIFF", cwd).1.split("\x1d")

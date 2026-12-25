@@ -18,18 +18,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
-#include <mach/mach.h>
 #include <pthread/qos.h>
 #include <sys/event.h>
 #else
 #include <sys/epoll.h>
 #endif
 
-// Every request runs in a libcurl thread, which writes the response into a pipe that the main thread reads. The pipe carries
+// The way back: what wire.c cannot do goes through libcurl, on Linux everything with TLS. Every request runs in a thread, which writes the response into a pipe that the main thread reads. The pipe carries
 // numbers of four bytes: the HTTP status (above its ten bits the seconds of Retry-After), then the length of each piece followed by its bytes, then 0 at the end. In place of
 // any of them comes -1 when the transfer failed, and after it the reason.
 #define CONN_COUNT 512
@@ -66,7 +66,7 @@ static char *copy_of(const void *p, size_t n) {
     return s;
 }
 
-// ---- libcurl: every thread runs one request at a time and keeps its handle, so its connection stays open for the next one
+// ---- libcurl: every thread runs one request at a time and keeps its handle, so its connections stay open for the next one
 static struct {
     CURLcode (*global_init)(long);
     CURL *(*easy_init)(void);
@@ -85,8 +85,7 @@ static const char lib_names[] = "curl_global_init\0curl_easy_init\0curl_easy_cle
 typedef struct Worker {
     struct Worker *next;
     struct Job *job;  // NULL while it is free
-    int sock;  // of its connection, -1 when there is none
-    char origin[128];  // where that leads
+    int sock;  // of the connection made last, -1 when that is closed
     pthread_cond_t wake;
 } Worker;
 typedef struct Job {
@@ -101,6 +100,15 @@ typedef struct Job {
 } Job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_load_mu = PTHREAD_MUTEX_INITIALIZER;
 
+int sys_names(void *file, const char *name, void *table) {
+    int ok = 1;
+    for (char *to = table; *name; name += strlen(name) + 1, to += sizeof(void *)) {
+        void *found = dlsym(file, name);
+        memcpy(to, &found, sizeof(found));
+        ok &= found != NULL;
+    }
+    return ok;
+}
 // NULL when libcurl is there, or the reason
 static const char *load_curl_locked(void) {
 #if defined(__APPLE__)
@@ -115,13 +123,7 @@ static const char *load_curl_locked(void) {
     void *file = NULL;
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !file; i++) file = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
     if (!file) { const char *e = dlerror(); snprintf(error, sizeof(error), "libcurl could not be loaded: %s", e ? e : ""); return error; }
-    int ok = 1;
-    char *to = (char *)&lib;
-    for (const char *name = lib_names; *name; name += strlen(name) + 1, to += sizeof(void *)) {
-        void *found = dlsym(file, name);
-        memcpy(to, &found, sizeof(found));
-        ok &= found != NULL;
-    }
+    int ok = sys_names(file, lib_names, &lib);
     snprintf(error, sizeof(error), "libcurl could not be initialized");
 #if defined(__APPLE__)
     // Secure Transport asks the system which certificates to trust.
@@ -155,7 +157,7 @@ static int ipv6_local(const uint8_t *p) {
     if (p[0] == 0xfe && (p[1] & 0xc0) == 0xc0) return 1;
     return 0;
 }
-static int sockaddr_local(const struct sockaddr *sa, socklen_t len) {
+int sys_net_local(const struct sockaddr *sa, uint32_t len) {
     if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
         return ipv4_local((const uint8_t *)&sin->sin_addr);
@@ -195,11 +197,15 @@ static int url_host_local(const char *url) {
 // The model, MCP servers and a proxy may have a name for a local address. A URL for the fetch tool comes from the model: neither it nor a
 // redirect may reach such an address, unless the URL itself is written as one.
 static int fetches(const Job *j) { return strncmp(j->hdr, "User-Agent:", 11) == 0; }
-static int has_proxy(void) { return getenv("https_proxy") || getenv("HTTPS_PROXY") || getenv("http_proxy") || getenv("all_proxy") || getenv("ALL_PROXY"); }
+int sys_net_proxy(void) {
+    static const char *const names[] = {"https_proxy", "HTTPS_PROXY", "http_proxy", "all_proxy", "ALL_PROXY"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) { const char *set = getenv(names[i]); if (set && *set) return 1; }
+    return 0;
+}
 static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
     (void)purpose;
     Job *j = ud;
-    j->blocked = sockaddr_local(&address->addr, (socklen_t)address->addrlen) && (j->redirected || (fetches(j) && !url_host_local(j->url) && !has_proxy()));
+    j->blocked = sys_net_local(&address->addr, address->addrlen) && (j->redirected || (fetches(j) && !url_host_local(j->url) && !sys_net_proxy()));
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
     if (fd == CURL_SOCKET_BAD) return fd;
@@ -262,30 +268,14 @@ static int progress_cb(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_
 static const struct { uint16_t option, value; } ALWAYS[] = {
     {CURLOPT_NOSIGNAL, 1}, {CURLOPT_TCP_NODELAY, 1}, {CURLOPT_TCP_KEEPALIVE, 1}, {CURLOPT_TCP_KEEPIDLE, 20}, {CURLOPT_TCP_KEEPINTVL, 5},
     {CURLOPT_CONNECTTIMEOUT, 15}, {CURLOPT_BUFFERSIZE, 8192}, {CURLOPT_UPLOAD_BUFFERSIZE, 16384}, {CURLOPT_LOW_SPEED_LIMIT, 1},
-    {CURLOPT_LOW_SPEED_TIME, 300}, {CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS}, {CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
+    {CURLOPT_LOW_SPEED_TIME, 300}, {CURLOPT_MAXCONNECTS, 1}, {CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2}, {CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS}, {CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
     {CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
 };
-// A body is as large as the whole conversation. On macOS a copy shares its memory until somebody writes there, and the caller drops its own at once.
-static char *copy_of_body(const void *p, size_t n) {
-#ifdef __APPLE__
-    vm_offset_t to;
-    mach_msg_type_number_t size;
-    return vm_read(mach_task_self(), (vm_address_t)p, n, &to, &size) ? NULL : (char *)to;
-#else
-    return copy_of(p, n);
-#endif
-}
-static void drop_job(Job *j) {
-#ifdef __APPLE__
-    if (j->body) vm_deallocate(mach_task_self(), (vm_address_t)j->body, j->body_len);
-#else
-    free(j->body);
-#endif
-    free(j->url); free(j->hdr); free(j);
-}
+static void drop_job(Job *j) { free(j->body); free(j->url); free(j->hdr); free(j); }
 static void run_job(Job *j, CURL **kept) {
     const char *why = load_curl();
     int get = j->fd >= 0 && !j->body_len;
+    // A GET has a handle and a connection of its own: opensocket_cb looks where every connection leads, and one that is used again would not come by there.
     CURL *e = why ? NULL : !get && *kept ? *kept : lib.easy_init();
     struct curl_slist *list = NULL;
     if (!why && !e) why = "libcurl could not be initialized";
@@ -347,18 +337,11 @@ static void *lib_thread(void *arg) {
     }
     return NULL;
 }
-static size_t origin_len(const char *url) { return strcspn(strstr(url, "://") + 3, "/?#") + (size_t)(strstr(url, "://") + 3 - url); }
-// A free thread, a new one if need be: the one connected to the host of `url`, for a GET rather one without connection.
-static Worker *worker_locked(const char *url, int get) {
+// The first free thread, a new one if need be: the oldest is the one that connected ahead, and has the connection of the last request.
+static Worker *worker_locked(void) {
     static Worker *all;
-    Worker *best = NULL;
-    int most = -1;
-    for (Worker *w = all; w; w = w->next) {
-        int same = w->sock >= 0 && !strncmp(w->origin, url, sizeof(w->origin) - 1 < origin_len(url) ? sizeof(w->origin) - 1 : origin_len(url));
-        int fit = get ? w->sock < 0 : 2 * same + (w->sock < 0);
-        if (!w->job && fit > most) { best = w; most = fit; }
-    }
-    if (best) return best;
+    Worker **last = &all;
+    for (; *last; last = &(*last)->next) if (!(*last)->job) return *last;
     Worker *w = calloc(1, sizeof(*w));
     pthread_t tid;
     pthread_attr_t attr;
@@ -374,20 +357,17 @@ static Worker *worker_locked(const char *url, int get) {
     int failed = pthread_create(&tid, &attr, lib_thread, w);
     pthread_attr_destroy(&attr);
     if (failed) { free(w); return NULL; }
-    w->next = all;
-    return all = w;
+    return *last = w;
 }
 // Takes copies of everything. `fd` gets the response, -1 to only open a connection.
 static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, size_t hn, const void *b, size_t bn) {
     Job *j = calloc(1, sizeof(*j));
     if (!j) return 0;
-    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body_len = bn; j->body = bn ? copy_of_body(b, bn) : NULL;
+    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body_len = bn; j->body = bn ? copy_of(b, bn) : NULL;
     if (j->url && j->hdr && (j->body || !bn) && valid_url(j->url)) {
-        int get = fd >= 0 && !bn;
         pthread_mutex_lock(&g_mu);
-        Worker *w = j->worker = worker_locked(j->url, get);
+        Worker *w = j->worker = worker_locked();
         if (w) {
-            if (!get) snprintf(w->origin, sizeof(w->origin), "%.*s", (int)origin_len(j->url), j->url);
             if (c) c->job = j;
             w->job = j;
             pthread_cond_signal(&w->wake);
@@ -425,22 +405,38 @@ static Conn *conn_of(int32_t h) { return h >= 0 && h < CONN_COUNT && g_conns[h] 
 void sys_net_warm(const uint8_t *u, size_t n) {
     if (n) { lib_start(NULL, -1, u, n, NULL, 0, NULL, 0); return; }
     pthread_mutex_lock(&g_mu);
-    worker_locked("://", 0);
+    worker_locked();
     pthread_mutex_unlock(&g_mu);
 }
-int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
-    int32_t slot = 0;
-    int p[2];
+int sys_net_events(void) {
 #ifdef __APPLE__
     if (g_events < 0) g_events = kqueue();
 #else
     if (g_events < 0) g_events = epoll_create1(EPOLL_CLOEXEC);
 #endif
+    return g_events;
+}
+#ifdef __APPLE__
+// The events of wire.c and the ones here differ in the lowest bit of what they name.
+void sys_net_watch(int fd, void *wire, int once_writable) {
+    struct kevent ev;
+    EV_SET(&ev, fd, once_writable ? EVFILT_WRITE : EVFILT_READ, EV_ADD | (once_writable ? EV_ONESHOT : EV_CLEAR), 0, 0, (char *)wire + 1);
+    kevent(g_events, &ev, 1, NULL, 0, NULL);
+}
+int sys_net_watch_child(int pid, void *of) {
+    struct kevent ev;
+    EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT | NOTE_EXITSTATUS, 0, of);
+    return kevent(g_events, &ev, 1, NULL, 0, NULL);
+}
+#endif
+int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
+    int32_t slot = 0;
+    int p[2];
     while (g_conns[slot] && g_conns[slot]->used) if (++slot == CONN_COUNT) return -1;
     Conn *c = g_conns[slot] ? g_conns[slot] : (g_conns[slot] = malloc(sizeof(Conn)));
     if (!c) return -1;
     c->used = 0;
-    if (g_events < 0 || pipe(p)) return -1;
+    if (sys_net_events() < 0 || pipe(p)) return -1;
     keep_private(p[0]); keep_private(p[1]);
     p[0] = sys_spare_low(p[0]); p[1] = sys_spare_low(p[1]);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
@@ -526,10 +522,12 @@ static int take_events(const struct timespec *wait, struct pollfd *p) {
     struct kevent ev[16];
     int n = kevent(g_events, NULL, 0, ev, 16, wait);
     for (int i = 0; i < n; i++) {
-        Conn *c = ev[i].udata;
+        char *of = ev[i].udata;
         int ended = (ev[i].flags & EV_EOF) != 0;
-        if (c) { c->dry = 0; c->ended = ended; }
-        if (p) p[c ? 1 : (int)ev[i].ident == p[0].fd ? 0 : 2].revents = ended ? POLLIN | POLLHUP : POLLIN;
+        if (ev[i].filter == EVFILT_PROC) sys_wire_judged(of, (int)ev[i].data);
+        else if ((uintptr_t)of & 1) sys_wire_event(of - 1, (int)ev[i].ident, ended);
+        else if (of) { ((Conn *)of)->dry = 0; ((Conn *)of)->ended = ended; }
+        if (p) p[of ? 1 : (int)ev[i].ident == p[0].fd ? 0 : 2].revents = ended ? POLLIN | POLLHUP : POLLIN;
     }
     return n;
 }
@@ -557,3 +555,46 @@ void sys_net_wake_drain(void) {
     }
 }
 #endif
+
+// The door of a sign-in. Browsers open connections that they may never use, so a silent one must not keep the others waiting.
+static int g_door = -1, g_guests[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, g_asking = -1;
+
+static int door_socket(int fd) {
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC), fcntl(fd, F_SETFL, O_NONBLOCK);
+    return fd;
+}
+
+int32_t sys_door(int32_t open) {
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof at;
+    for (int i = 0; i < 8; i++) if (g_guests[i] >= 0) close(g_guests[i]), g_guests[i] = -1;
+    if (g_door >= 0) close(g_door);
+    g_door = open ? door_socket(socket(AF_INET, SOCK_STREAM, 0)) : -1;
+    if (g_door < 0 || bind(g_door, (struct sockaddr *)&at, size) || listen(g_door, 8) || getsockname(g_door, (struct sockaddr *)&at, &size)) return -1;
+    return ntohs(at.sin_port);
+}
+
+int64_t sys_door_read(uint8_t *buf, size_t cap) {
+    static unsigned next;
+    for (int fd; g_door >= 0 && (fd = door_socket(accept(g_door, NULL, NULL))) >= 0;) {
+        int *seat = &g_guests[next++ % 8];
+        if (*seat >= 0) close(*seat);
+        *seat = fd;
+    }
+    for (g_asking = 0; g_asking < 8; g_asking++) {
+        ssize_t n = g_guests[g_asking] < 0 ? -1 : recv(g_guests[g_asking], buf, cap, 0);
+        if (n > 0) return n;
+        if (n == 0) close(g_guests[g_asking]), g_guests[g_asking] = -1;
+    }
+    return 0;
+}
+
+void sys_door_answer(const uint8_t *data, size_t len) {
+    send(g_guests[g_asking], data, len, MSG_NOSIGNAL);
+    close(g_guests[g_asking]);
+    g_guests[g_asking] = -1;
+}
+
+void sys_random(uint8_t *out, size_t len) {
+    if (getentropy(out, len) != 0) _exit(1);
+}

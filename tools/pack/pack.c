@@ -1,6 +1,6 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
    usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the pages where the groups of hot.txt end, as hot.sh prints them
-          pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
+          pack macos-finish LAUNCHER PAYLOAD   drops what the launcher does not need, puts the payload in, and signs it
           pack linux PROGRAM PAYLOAD
           pack linux-finish LAUNCHER        cuts what no segment has */
 #include "encode.h"
@@ -51,7 +51,7 @@ typedef struct {
     uint8_t *data;
     size_t size;
     struct segment_command_64 *text, *writable, *linkedit;
-    range code, stubs, inits, unwind, frames;
+    range code, stubs, inits, texts, unwind, frames;
     uint32_t entry;
     const uint8_t *fixups;
     uint32_t fixups_size;
@@ -83,7 +83,7 @@ static program read_program(const char *path) {
         for (uint32_t k = 0; k < s->nsects; k++, c++) {
             static const struct { const char *name; size_t where; } known[] = {
                 {"__text", offsetof(program, code)}, {"__stubs", offsetof(program, stubs)}, {"__init_offsets", offsetof(program, inits)},
-                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)},
+                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)}, {"__cstring", offsetof(program, texts)},
             };
             range r = {(uint32_t)(c->addr - p.text->vmaddr), (uint32_t)c->size};
             for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
@@ -177,7 +177,8 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     uint32_t code_end = p.stubs.at + p.stubs.size, shared = code_end & ~(PAGE - 1u), constants_end = h.writable, at = 0, group = 0;
     filter_arm64(image, 0, code_end);
     while (!image[constants_end - 1]) constants_end--;
-    uint32_t middle = code_end + (constants_end - code_end) / 2;
+    /* Texts pack better without the other constants, as each block has tables of its own. */
+    uint32_t middle = p.texts.at > code_end && p.texts.at < constants_end ? p.texts.at : code_end + (constants_end - code_end) / 2;
     add_block(b, &nb, image, h.writable, h.names_end, 1);
     add_block(b, &nb, image, code_end, middle, 1);
     add_block(b, &nb, image, middle, constants_end, 1);
@@ -187,7 +188,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
         cuts += *cuts == ',';
         if (!cut || cut > shared) cut = shared;
         while (at < cut) {
-            uint32_t pages = group < PROMPT ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
+            uint32_t pages = group < PROMPT ? FIRST_PAGES : group == PROMPT ? PROMPT_PAGES : OTHER_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
             add_block(b, &nb, image, at, to, 4);
             at = to;
         }
@@ -197,19 +198,22 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     h.nblocks = (uint32_t)nb;
 
     bytes sections[SECTIONS], payload = {0};
-    struct packed_block table[MAX_BLOCKS + 1] = {{0}};
     compress(b, nb, sections);
-    uint32_t src = (uint32_t)(sizeof h + sizeof *table * (size_t)(nb + 1));
-    for (int s = 0; s < SECTIONS; s++) h.sections[s] = src, src += (uint32_t)sections[s].n;
-    for (int i = 0; i < nb; i++) table[i] = (struct packed_block){(uint32_t)(b[i].bytes - image), (uint32_t)b[i].size, src}, src += (uint32_t)b[i].packed_size;
-    table[nb].src = src;
+    uint32_t model = 0, src = (uint32_t)(sizeof h + sizeof(struct packed_block) * (size_t)nb);
+    for (int s = 0; s < SECTIONS; s++) {
+        h.sections[s] = (struct packed){src, (uint32_t)sections[s].n};
+        src += h.sections[s].size;
+        model += h.sections[s].size;
+    }
     put(&payload, &h, sizeof h);
-    put(&payload, table, sizeof *table * (size_t)(nb + 1));
+    for (int i = 0; i < nb; i++) {
+        put(&payload, &(struct packed_block){(uint32_t)(b[i].bytes - image), (uint32_t)b[i].size, {src, (uint32_t)b[i].packed_size}}, sizeof(struct packed_block));
+        src += (uint32_t)b[i].packed_size;
+    }
     for (int s = 0; s < SECTIONS; s++) put(&payload, sections[s].p, sections[s].n);
     for (int i = 0; i < nb; i++) put(&payload, b[i].packed, b[i].packed_size);
-    put(&payload, "\0\0\0", 4);
     write_file(out, &payload);
-    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, nb, table[0].src - h.sections[0], h.size);
+    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, nb, model, h.size);
 }
 
 static void put_network(bytes *b, uint64_t v, int n) {
@@ -222,36 +226,85 @@ static void put_hash(bytes *b, const void *p, size_t n) {
     put(b, hash, sizeof hash);
 }
 
-/* Drops the writable data, which is all zeros, and the symbols. */
-static bytes strip_launcher(bytes in) {
+/* Puts the parts of the payload in their places: as many into `page` as fill it best, the others into `rest`, which will be `distance` after it. */
+static void place_payload(const bytes *payload, uint32_t distance, bytes *page, size_t room, bytes *rest) {
+    enum { MOST = SECTIONS + MAX_BLOCKS, OVERREAD = 4 }; /* the decoders read that much after the end of a part */
+    bytes head = {0}, first = {0};
+    put(&head, payload->p, payload->n);
+    struct pack *h = (void *)head.p;
+    size_t head_size = sizeof *h + sizeof h->blocks[0] * h->nblocks, most = 0;
+    struct packed *parts[MOST];
+    int n = 0, here[MOST] = {0};
+    for (int i = 0; i < SECTIONS; i++) parts[n++] = &h->sections[i];
+    for (uint32_t i = 0; i < h->nblocks; i++) parts[n++] = &h->blocks[i].packed;
+    if (room < head_size + OVERREAD) die("no room for the table of the blocks after the launcher");
+    room -= head_size + OVERREAD;
+
+    /* taken[s] says which part comes last, counted from 1, where parts of s bytes in all are chosen. Going down, each part counts once. */
+    uint8_t *taken = need(room + 1);
+    for (int i = 0; i < n; i++) for (size_t s = room; s >= parts[i]->size; s--) if (!taken[s] && (s == parts[i]->size || taken[s - parts[i]->size])) taken[s] = (uint8_t)(i + 1);
+    for (size_t s = 1; s <= room; s++) if (taken[s]) most = s;
+    for (size_t s = most; s; s -= parts[taken[s] - 1]->size) here[taken[s] - 1] = 1;
+    free(taken);
+    for (int i = 0; i < n; i++) {
+        bytes *to = here[i] ? &first : rest;
+        uint32_t at = (uint32_t)to->n;
+        put(to, payload->p + parts[i]->src, parts[i]->size);
+        parts[i]->src = at + (here[i] ? (uint32_t)head_size : distance);
+    }
+    h->rest = distance;
+    h->rest_end = distance + (uint32_t)rest->n;
+    put(page, head.p, head_size);
+    put(page, first.p, first.n);
+}
+
+/* Drops the writable data, which is all zeros, and the symbols, and puts the payload in. */
+static bytes fill_launcher(bytes in, const bytes *payload) {
     struct mach_header_64 h = *(const struct mach_header_64 *)in.p;
-    uint32_t text = 0, linkedit = 0, end = 0, first_section = 0, count = h.ncmds;
-    const uint8_t *at = in.p + sizeof h;
-    bytes out = {0};
+    uint32_t text = 0, linkedit = 0, first_section = 0, count = h.ncmds;
+    uint64_t linkedit_address = 0;
+    struct section_64 place = {0};
+    bytes out = {0}, page = {0}, rest = {0};
     if (h.magic != MH_MAGIC_64) die("the launcher is not a 64-bit Mach-O");
+    const uint8_t *at = in.p + sizeof h;
+    for (uint32_t i = 0; i < count; i++, at += ((const struct load_command *)at)->cmdsize) {
+        const struct segment_command_64 *s = (const void *)at;
+        if (s->cmd != LC_SEGMENT_64) continue;
+        if (is_named(s->segname, "__LINKEDIT")) {
+            linkedit = (uint32_t)s->fileoff;
+            linkedit_address = s->vmaddr;
+        } else if (is_named(s->segname, "__TEXT")) {
+            text = (uint32_t)s->filesize;
+            first_section = ((const struct section_64 *)(s + 1))->offset;
+            place = ((const struct section_64 *)(s + 1))[s->nsects - 1];
+        }
+    }
+    if (!text || !linkedit) die("the launcher lacks a segment");
+    if (!is_named(place.sectname, "__payload")) die("the launcher does not end with the place for the payload");
+    for (uint32_t i = place.offset; i < linkedit; i++) if (in.p[i]) die("the launcher has data that is not zero");
+    place_payload(payload, (uint32_t)(linkedit_address - place.addr), &page, text - place.offset, &rest);
+    put(&rest, "\0\0\0\0\0\0\0", -rest.n & 7);
+
     put(&out, &h, sizeof h);
+    at = in.p + sizeof h;
     for (h.ncmds = 0; count--; h.ncmds++) {
         struct load_command c = *(const struct load_command *)at;
         if (c.cmd == LC_SEGMENT_64) {
             struct segment_command_64 s = *(const struct segment_command_64 *)at;
-            if (is_named(s.segname, "__TEXT")) {
-                text = end = (uint32_t)s.filesize;
-                first_section = ((const struct section_64 *)(at + sizeof s))->offset;
-            } else if (is_named(s.segname, "__LINKEDIT")) {
-                linkedit = (uint32_t)s.fileoff;
-                s.fileoff = text;
-            } else {
-                s.fileoff = s.filesize = 0;
-            }
+            size_t sections = out.n + sizeof s;
+            if (is_named(s.segname, "__LINKEDIT")) s.fileoff = text;
+            else if (!is_named(s.segname, "__TEXT")) s.fileoff = s.filesize = 0;
             put(&out, &s, sizeof s);
             put(&out, at + sizeof s, c.cmdsize - sizeof s);
+            if (is_named(s.segname, "__TEXT")) ((struct section_64 *)(out.p + sections))[s.nsects - 1].size = page.n;
         } else if (c.cmd == LC_DYLD_INFO_ONLY) {
-            uint32_t info[sizeof(struct dyld_info_command) / 4];
+            uint32_t info[sizeof(struct dyld_info_command) / 4], start = text + (uint32_t)rest.n, end = start;
             memcpy(info, at, sizeof info);
             for (int k = 2; k < 12; k += 2) if (info[k]) { /* pairs of an offset and a size */
-                info[k] -= linkedit - text;
+                info[k] += start - linkedit;
                 if (info[k] + info[k + 1] > end) end = info[k] + info[k + 1];
             }
+            put(&rest, in.p + linkedit, end - start);
             put(&out, info, sizeof info);
         } else if (c.cmd == LC_SYMTAB || c.cmd == LC_DYSYMTAB || c.cmd == LC_DATA_IN_CODE) {
             h.ncmds--;
@@ -262,17 +315,16 @@ static bytes strip_launcher(bytes in) {
         }
         at += c.cmdsize;
     }
-    if (!text || !linkedit) die("the launcher lacks a segment");
-    for (uint32_t i = text; i < linkedit; i++) if (in.p[i]) die("the launcher has data that is not zero");
     h.sizeofcmds = (uint32_t)(out.n - sizeof h);
     if (out.n + sizeof(struct linkedit_data_command) > first_section) die("no room for the load commands");
     memcpy(out.p, &h, sizeof h);
     memset(in.p, 0, first_section);
     memcpy(in.p, out.p, out.n);
+    memcpy(in.p + place.offset, page.p, page.n);
     out.n = 0;
     put(&out, in.p, text);
-    put(&out, in.p + linkedit, end - text);
-    put(&out, "\0\0\0\0\0\0\0", -end & 7);
+    put(&out, rest.p, rest.n);
+    put(&out, "\0\0\0\0\0\0\0", -out.n & 7);
     return out;
 }
 
@@ -334,8 +386,8 @@ static void sign(bytes *b) {
     put(b, s.p, s.n);
 }
 
-static void finish_macos(const char *path) {
-    bytes b = strip_launcher(read_file(path));
+static void finish_macos(const char *path, const char *payload) {
+    bytes parts = read_file(payload), b = fill_launcher(read_file(path), &parts);
     sign(&b);
     write_file(path, &b);
 }
@@ -440,7 +492,7 @@ static void pack_linux(const char *in, const char *out) {
 int main(int argc, char **argv) {
 #ifdef __APPLE__
     if (argc == 5 && !strcmp(argv[1], "macos")) return pack_macos(argv[2], argv[3], argv[4]), 0;
-    if (argc == 3 && !strcmp(argv[1], "macos-finish")) return finish_macos(argv[2]), 0;
+    if (argc == 4 && !strcmp(argv[1], "macos-finish")) return finish_macos(argv[2], argv[3]), 0;
 #endif
     if (argc == 4 && !strcmp(argv[1], "linux")) return pack_linux(argv[2], argv[3]), 0;
     if (argc == 3 && !strcmp(argv[1], "linux-finish")) return write_file(argv[2], &(bytes[]){read_elf(argv[2])}[0]), 0;

@@ -1,0 +1,350 @@
+/// HTTP/1.1 as bytes: addresses, the head of a request, and the reply. That comes in pieces of any size from a server nobody vouches for.
+namespace app.http
+
+pub struct Url {
+    pub tls: bool
+    /// In small letters, without the brackets of an IPv6 address.
+    pub host: str
+    pub port: u64
+    /// With the query, as it goes into the request.
+    pub path: str
+}
+
+/// None when it is not one, or one that libcurl understands better: with a user's name, or a host in other letters.
+pub fn parse(url: str) -> Option<Url> {
+    let b: [u8] = url
+    let tls = is_prefix(b, "https://")
+    if !tls && !is_prefix(b, "http://") { return .None }
+    let from: u64 = if tls { 8 } else { 7 }
+    let to = from
+    while to < b.len() && b[to] != '/' && b[to] != '?' && b[to] != '#' { to += 1 }
+    let host = std.bytes.Bytes.new()
+    let six = from < to && b[from] == '['
+    let i = if six { from + 1 } else { from }
+    while i < to && b[i] != (if six { ']' } else { ':' }) {
+        let c = lower(b[i])
+        let good = is_digit(c) || c == '.' || (if six { c == ':' || (c >= 'a' && c <= 'f') } else { c == '-' || c == '_' || (c >= 'a' && c <= 'z') })
+        if !good { return .None }
+        host.push_byte(c)
+        i += 1
+    }
+    if six { i += 1 }
+    if host.is_empty() || host.len() > 253 || i > to { return .None }
+    let port: u64 = if tls { 443 } else { 80 }
+    if i < to {
+        if b[i] != ':' { return .None }
+        if i + 1 < to { port = number(b[i + 1..to])? }
+        if port == 0 || port > 65535 { return .None }
+    }
+    let path = std.bytes.Bytes.new()
+    if to >= b.len() || b[to] != '/' { path.push_byte('/') }
+    for c in b[to..] {
+        if c == '#' { break }
+        if c < ' ' || c == 0x7f { return .None }
+        if c == ' ' || c >= 0x80 {
+            path.push_byte('%')
+            path.push_byte(HEX[(c >> 4).to_u64()])
+            path.push_byte(HEX[(c & 15).to_u64()])
+        } else { path.push_byte(c) }
+    }
+    .Some(Url { tls, host: host.into_str() ?? "", port, path: path.into_str() ?? "" })
+}
+
+priv const HEX: [u8; 16] = b"0123456789ABCDEF"
+
+/// Where the header Location of an answer from `base` leads.
+pub fn join(base: str, to: str) -> str {
+    if to.contains("://") && (is_prefix(to, "http:") || is_prefix(to, "https:")) { return to.clone() }
+    let host = (base.find("://") ?? return to.clone()) + 3
+    if to.starts_with("//") { return "${base[0..host - 2]}$to" }
+    let end = host
+    while end < base.len() && base.byte(end) != '/' && base.byte(end) != '?' && base.byte(end) != '#' { end += 1 }
+    if to.starts_with("/") { return "${base[0..end]}${plain_path(to)}" }
+    let query = end
+    while query < base.len() && base.byte(query) != '?' && base.byte(query) != '#' { query += 1 }
+    if to.is_empty() || to.starts_with("?") || to.starts_with("#") { return "${base[0..query]}$to" }
+    let folder = query
+    while folder > end && base.byte(folder - 1) != '/' { folder -= 1 }
+    "${base[0..end]}${plain_path("${if folder == end { "/" } else { "" }}${base[end..folder]}$to")}"
+}
+
+/// Without the parts . and .. before its query.
+priv fn plain_path(path: str) -> str {
+    let end = std.num.min(path.find("?") ?? path.len(), path.find("#") ?? path.len())
+    let kept: Vec<str> = []
+    let whole = path[0..end].clone()
+    let parts = whole.split("/")
+    for i in 0..parts.len() {
+        let last = i + 1 == parts.len()
+        if parts[i] == ".." { if kept.len() > 1 { kept.truncate(kept.len() - 1) } } else if parts[i] != "." { kept.push(parts[i].clone()) }
+        if last && (parts[i] == "." || parts[i] == "..") { kept.push("") }
+    }
+    "${std.text.join(kept, "/")}${path[end..]}"
+}
+
+/// The head of a request with the lines `headers`, of which none can end the head or change how long the body is.
+pub fn head(u: Url, headers: str, size: Option<u64>, zip: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(u.path.len() + headers.len() + 128)
+    out.push_str(if size is .None { "GET " } else { "POST " })
+    out.push_str(u.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    let six = u.host.contains(":")
+    if six { out.push_byte('[') }
+    out.push_str(u.host)
+    if six { out.push_byte(']') }
+    if u.port != (if u.tls { 443 } else { 80 }) {
+        out.push_byte(':')
+        out.push_u64(u.port)
+    }
+    let accept = false
+    let b: [u8] = headers
+    let at: u64 = 0
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line = std.bytes.trim_ascii(b[at..end])
+        at = end + 1
+        let colon = name_end(line)
+        let good = colon > 0 && !OURS.contains(small(line[0..colon]))
+        for c in line { if (c < ' ' && c != '\t') || c == 0x7f { good = false } }
+        if !good { continue }
+        if is(line[0..colon], "accept") { accept = true }
+        out.push_str("\r\n")
+        out.push_bytes(line)
+    }
+    if !accept { out.push_str("\r\nAccept: */*") }
+    if zip { out.push_str("\r\nAccept-Encoding: gzip") }
+    if size is .Some(n) {
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(n)
+    }
+    out.push_str("\r\n\r\n")
+    out
+}
+
+/// What only `head` may say.
+priv const OURS: str = " host accept-encoding content-length transfer-encoding connection expect te trailer upgrade keep-alive "
+
+/// The name of a header between spaces, to look it up in a list.
+priv fn small(name: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(' ')
+    for c in name { out.push_byte(lower(c)) }
+    out.push_byte(' ')
+    out.into_str() ?? ""
+}
+
+@derive(Copy, Eq) priv enum Part { Head, Length, Close, Size, Extra, Data, Break, Trailer, Done, Bad }
+
+/// More than any honest head, and the most for all the lines between and after the chunks too.
+priv const HEAD_MAX: u64 = 65536
+
+/// The answer to one request.
+pub struct Reply {
+    /// 0 until its head is complete.
+    pub status: i32 = 0
+    /// Seconds, 0 when the server did not ask to wait.
+    pub retry_after: u64 = 0
+    pub location: str = ""
+    /// Whether the connection can take another request when this reply is over.
+    pub keep: bool = false
+    /// Whether the body is packed with gzip.
+    pub zipped: bool = false
+    priv part: Part = .Head
+    priv head: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What is left of the body or of the chunk.
+    priv left: u64 = 0
+    /// Bytes in this line so far, without its end.
+    priv line: u64 = 0
+    /// Bytes that were no body.
+    priv extra: u64 = 0
+}
+
+pub fn Reply.new() -> Reply { Reply {} }
+pub fn Reply.over(r: Reply) -> bool { r.part == .Done }
+pub fn Reply.bad(r: Reply) -> bool { r.part == .Bad }
+
+/// The server has closed the connection, `clean` when nobody else can have done it.
+pub fn Reply.end(mut r: Reply, clean: bool) {
+    if r.part != .Done { r.part = if r.part == .Close && clean { .Done } else { .Bad } }
+    r.keep = false
+}
+
+/// Takes the first `size` bytes of `data`, which have arrived, and leaves of them only the body, at the start. How much that is.
+pub fn Reply.feed(mut r: Reply, mut data: [u8], size: u64) -> u64 {
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < size {
+        if r.part == .Length || r.part == .Data || r.part == .Close {
+            let n = size - i
+            if r.part != .Close {
+                n = std.num.min(n, r.left)
+                r.left -= n
+            }
+            if kept != i { std.slice.copy_within(mut data, kept, i, n) }
+            kept += n
+            i += n
+            if r.part != .Close && r.left == 0 { r.part = if r.part == .Data { .Break } else { .Done } }
+            continue
+        }
+        if r.part == .Done || r.part == .Bad {
+            // Nobody asked for more.
+            r.keep = false
+            break
+        }
+        let c = data[i]
+        i += 1
+        r.extra += 1
+        if r.extra > HEAD_MAX { r.part = .Bad }
+        if r.part == .Head { r.head.push_byte(c) }
+        if c == '\n' { r.line_end() } else if c == '\r' {
+            // It belongs to the end of the line, or it does no harm. No digit of a size may follow.
+            if r.part == .Size && r.line > 0 { r.part = .Extra }
+        } else { r.line_byte(c) }
+    }
+    kept
+}
+
+priv fn Reply.line_byte(mut r: Reply, c: u8) {
+    r.line += 1
+    if r.part == .Break { r.part = .Bad }
+    if r.part != .Size { return }
+    let d = digit(c)
+    if d < 16 {
+        // 15 digits are more than any chunk and still far from an overflow.
+        if r.line > 15 { r.part = .Bad } else { r.left = r.left * 16 + d }
+    } else if r.line > 1 && (c == ';' || c == ' ' || c == '\t') { r.part = .Extra } else { r.part = .Bad }
+}
+
+priv fn Reply.line_end(mut r: Reply) {
+    let empty = r.line == 0
+    r.line = 0
+    match r.part {
+        .Head => { if empty { r.read_head() } }
+        .Size | .Extra => {
+            if empty { r.part = .Bad } else {
+                r.part = if r.left == 0 { .Trailer } else { .Data }
+                r.extra = 0
+            }
+        }
+        .Break => { r.part = .Size }
+        .Trailer => { if empty { r.part = .Done } }
+        _ => {}
+    }
+}
+
+priv fn Reply.read_head(mut r: Reply) {
+    let head = std.mem.replace(mut r.head, std.bytes.Bytes.new())
+    r.part = .Bad
+    let b: [u8] = head.view_of()
+    if b.len() < 13 || !is_prefix(b, "HTTP/1.") || !is_digit(b[7]) || b[8] != ' ' || is_digit(b[12]) { return }
+    let status = number(b[9..12]) ?? 0
+    if status < 100 || status == 101 { return }
+    let length: Option<u64> = .None
+    let chunked = false
+    let keep = b[7] != '0'
+    let now: u64 = 0
+    let until: u64 = 0
+    let at = std.bytes.find_byte(b, 0, b.len(), '\n') + 1
+    while at < b.len() {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line = b[at..end]
+        at = end + 1
+        let colon = name_end(line)
+        if colon == 0 {
+            if std.bytes.trim_ascii(line).is_empty() { continue }
+            return
+        }
+        let name = line[0..colon]
+        let value = std.bytes.trim_ascii(line[colon + 1..])
+        if is(name, "content-length") {
+            let n = number(value) ?? return
+            if length is .Some(before) && before != n { return }
+            length = .Some(n)
+        } else if is(name, "transfer-encoding") {
+            if chunked || !is(value, "chunked") { return }
+            chunked = true
+        } else if is(name, "connection") {
+            if small(value).contains("close") { keep = false }
+        } else if is(name, "retry-after") {
+            r.retry_after = number(value) ?? 0
+            until = date(value) ?? 0
+        } else if is(name, "date") {
+            now = date(value) ?? 0
+        } else if is(name, "content-encoding") {
+            r.zipped = is(value, "gzip") || is(value, "x-gzip")
+            // Nobody asked for that.
+            if !r.zipped && !is(value, "identity") && !value.is_empty() { return }
+        } else if is(name, "location") { r.location = std.text.from_utf8_lossy(value) }
+    }
+    if status < 200 {
+        // The real answer follows.
+        r.part = .Head
+        return
+    }
+    // A moment is one of the server's clock, which may be another than ours.
+    if now > 0 && until > now { r.retry_after = until - now }
+    r.retry_after = std.num.min(r.retry_after, 1_000_000)
+    r.status = status.to_i32()
+    r.left = 0
+    r.keep = keep
+    if status == 204 || status == 304 { r.part = .Done } else if chunked {
+        r.part = .Size
+        // Two lengths are one too many.
+        if length is .Some(_) { r.keep = false }
+    } else if length is .Some(n) {
+        r.left = n
+        r.part = if n == 0 { .Done } else { .Length }
+    } else {
+        r.part = .Close
+        r.keep = false
+    }
+}
+
+/// Where the name of the header ends, 0 when this is none.
+priv fn name_end(line: [u8]) -> u64 {
+    for i in 0..line.len() {
+        if line[i] == ':' { return i }
+        if line[i] <= ' ' || line[i] >= 0x7f { return 0 }
+    }
+    0
+}
+
+/// Decimal digits and nothing else, None also when it is too large.
+priv fn number(text: [u8]) -> Option<u64> {
+    if text.is_empty() || text.len() > 18 { return .None }
+    let n: u64 = 0
+    for c in text {
+        if !is_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// Seconds since 1970 of a date like "Sun, 06 Nov 1994 08:49:37 GMT", the only form that servers may still write.
+priv fn date(text: [u8]) -> Option<u64> {
+    if text.len() != 29 || !is(text[25..29], " GMT") { return .None }
+    let day = number(text[5..7])?
+    let year = number(text[12..16])?
+    let month: u64 = 0
+    while month < 12 && !is(text[8..11], MONTHS[month]) { month += 1 }
+    let time = number(text[17..19])? * 3600 + number(text[20..22])? * 60 + number(text[23..25])?
+    if month == 12 || day == 0 || day > 31 || year < 1970 { return .None }
+    // Counted from March, so that the day a leap year adds is the last one.
+    let m = (month + 10) % 12
+    let y = if month < 2 { year - 1 } else { year }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day
+    .Some((days - 719_469) * 86400 + time)
+}
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+/// The value of a hexadecimal digit, 16 for anything else.
+priv fn digit(c: u8) -> u64 {
+    if is_digit(c) { return (c - '0').to_u64() }
+    let l = lower(c)
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u64() + 10 } else { 16 }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn is(text: [u8], want: str) -> bool { std.bytes.eq_ignore_ascii_case(text, 0, text.len(), want) }
+priv fn is_prefix(text: [u8], want: str) -> bool { text.len() >= want.len() && is(text[0..want.len()], want) }

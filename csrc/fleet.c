@@ -47,10 +47,12 @@ int32_t sys_hold(const uint8_t *path, size_t len) {
     char name[1024];
     int fd = path_of(name, path, len) ? open(name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
     if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
     close(fd);
     return -1;
 }
+
+void sys_let_go(int32_t lock) { close(lock); }
 
 void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len) {
     char dir[1024], path[1100];

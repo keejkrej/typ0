@@ -62,8 +62,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             return FAILED
         }
     }
-    // libcurl loads while the request is put together.
-    app.sys.C.net_warm("")
+    // Connects while the request is put together, or loads libcurl.
+    app.net.warm(app.providers.route(x.agent.cfg, x.agent.cfg.model).base, false)
     match prompt(mut x) {
         .Ok(text) => x.agent.submit(text),
         .Err(why) => {
@@ -147,8 +147,8 @@ priv fn Run.step(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env,
     if !lost.is_empty() { x.say(lost) }
     if x.agent.tries != x.tries {
         x.tries = x.agent.tries
-        let left = std.u64.saturating_sub(x.agent.retry_deadline, app.sys.C.now_ms()) + 999
-        if x.agent.has_retry { x.say("${x.agent.retry_why}; trying again in ${app.activity.time_text(left)}") }
+        let left = std.u64.saturating_sub(x.agent.retry_deadline, app.sys.C.now_ms())
+        if x.agent.has_retry { x.say("${x.agent.retry_why}; trying again${if left == 0 { "" } else { " in ${app.activity.time_text(left + 999)}" }}") }
     }
     let ended = false
     let spoken = ""

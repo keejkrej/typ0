@@ -38,6 +38,8 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+/* <p>packed caf&#233;</p> and more around it, as gzip has it */
+static const char PACKED[] = "\37\213\10\0\0\0\0\0\2\23\263\311(\311\315\261\263I\312O\251\264\263)\260+HL\316NMQHNLSS\66\62\66\266\266\321/\260\263\321\207\310\352\203\225\2\0\206\241\253\335\61\0\0";
 static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
 
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
@@ -45,17 +47,20 @@ static const char *refusal;    /* the status and the message for each request to
 static const char *wanted_key; /* every other one is refused */
 static int pause_ms; /* between the events of an answer, and before a refusal */
 static char keys_sent[1 << 16]; /* "PATH KEY" of each request with a key */
+static enum { USUAL, PIECES, OLD, FORGETFUL } way; /* how the gateway sends: with the length, in chunks that cut everything, until it closes, or it
+                                                      closes instead of a second answer on the same connection */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
 static _Atomic int connections;    /* how many the gateway has had */
 static char seen[1 << 20];         /* what the program wrote since the last check, without escape sequences */
 static int with_escapes;           /* keep them in `seen` */
+static int leaked;                 /* a token of an account was on the screen */
 static char last_request[1 << 20]; /* written by the gateway before it answers */
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
 static struct { pid_t pid; int fd; } running[8];
-static pid_t refused_pid;           /* runs beside the other cases */
+static pid_t refused_pid[2];        /* run beside the other cases */
 static jmp_buf next_case;
 static int failures;
 
@@ -88,7 +93,7 @@ static void check(int ok, const char *what, const char *detail) {
     }
     size_t length = strlen(detail);
     usleep(200000); /* one that crashed may need a moment */
-    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid) {
+    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid[0] && running[i].pid != refused_pid[1]) {
         int status;
         if (waitpid(running[i].pid, &status, WNOHANG) <= 0) stop(i, &status);
         else {
@@ -118,9 +123,24 @@ static const char *events_of(const char *text) {
     return events;
 }
 
+enum { WEB = 1, ZIPPED, MOVED, HOLLOW }; /* the pages */
 /* The model calls two tools, and answers once their results are back. */
 static void reply(FILE *client, const char *body, int page, int known, int head) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
+    if (!*body && page == HOLLOW) {
+        /* As gzip has it: blocks of 0 bytes, for as long as somebody reads. */
+        fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\n\r\n");
+        for (size_t n = fwrite("\37\213\10\0\0\0\0\0\0\3", 1, 10, client); n;) n = fwrite("\0\0\0\377\377", 5, 1, client);
+        return;
+    }
+    if (!*body && (page == ZIPPED || page == MOVED)) {
+        size_t size = page == ZIPPED ? sizeof PACKED : 0;
+        if (size) fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: %zu\r\n\r\n", size);
+        else fprintf(client, "HTTP/1.1 302 Found\r\nlocation: page\r\ncontent-length: 0\r\n\r\n");
+        fwrite(PACKED, 1, size, client);
+        fflush(client);
+        return;
+    }
     if (!known || (*body && refusal)) {
         const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
         if (*body) usleep((useconds_t)pause_ms * 1000);
@@ -130,9 +150,18 @@ static void reply(FILE *client, const char *body, int page, int known, int head)
     }
     if (*body) {
         kind = "text/event-stream";
-        content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
+        content = strstr(body, TOOL_RESULT) || strstr(body, "function_call_output") || strstr(body, "was cut off") ? last_reply : first_reply;
     }
-    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    if (*body && way == PIECES) {
+        fprintf(client, "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n");
+        for (int n; *content; content += n) {
+            n = (int)strnlen(content, 7);
+            fprintf(client, "%x;of=7\r\n%.*s\r\n", (unsigned)n, n, content);
+            fflush(client);
+        }
+        fprintf(client, "0\r\nx-end: 1\r\n\r\n");
+    } else if (*body && way == OLD) fprintf(client, "HTTP/1.0 200 OK\n\n");
+    else fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
     /* typ0 opens its connection with a HEAD. A body after it would be read as the answer to the prompt that follows. */
     if (head) content = "";
     for (const char *next; *content; content = next) {
@@ -144,24 +173,36 @@ static void reply(FILE *client, const char *body, int page, int known, int head)
     fflush(client);
 }
 
+static const char *(*account)(const char *path, const char *body, const char *key); /* a server that has something of its own to say, or NULL */
+
 static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
-    char line[4096], path[128] = "", *body = calloc(1, sizeof last_request);
+    char line[4096], path[128] = "", key[256] = "", *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0, open = 0, known = 0, head = 0;
+    int page = 0, open = 0, known = 0, asked = 0, head = 0;
     while (fgets(line, sizeof line, in)) {
-        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : !strncmp(line + 4, "/hollow", 7) ? HOLLOW : 0;
         if (strstr(line, " HTTP/1.1")) head = !strncmp(line, "HEAD ", 5);
         if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
         if (wanted_key && !strncasecmp(line, "authorization: Bearer ", 22)) known = !strncmp(line + 22, wanted_key, strcspn(line + 22, "\r")) && strlen(wanted_key) == strcspn(line + 22, "\r");
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
+        if (!strncasecmp(line, "authorization: Bearer ", 22)) snprintf(key, sizeof key, "%.*s", (int)strcspn(line + 22, "\r"), line + 22);
         if (strcmp(line, "\r\n")) continue;
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
+        const char *own = account && !head ? account(path, body, key) : NULL;
+        if (own) {
+            fprintf(out, "HTTP/1.1 %.3s X\r\ncontent-length: %zu\r\n\r\n%s", own, strlen(own + 4), own + 4);
+            fflush(out);
+            length = 0;
+            continue;
+        }
+        if (length && ++asked == 2 && way == FORGETFUL) break;
         reply(out, body, page, open || known || !wanted_key, head);
+        if (length && way == OLD) break;
         length = 0;
     }
     fclose(in);
@@ -179,17 +220,18 @@ static void *accept_clients(void *arg) {
     }
 }
 
-static void start_gateway(void) {
+/* A server on a port of its own, which this returns. */
+static int listen_with(void *(*server_thread)(void *)) {
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof address;
     pthread_t thread;
     int server = socket(AF_INET, SOCK_STREAM, 0);
     if (bind(server, (void *)&address, size) || listen(server, 64) || getsockname(server, (void *)&address, &size) ||
-        pthread_create(&thread, NULL, accept_clients, (void *)(long)server)) {
+        pthread_create(&thread, NULL, server_thread, (void *)(long)server)) {
         perror("gateway");
         exit(1);
     }
-    port = ntohs(address.sin_port);
+    return ntohs(address.sin_port);
 }
 
 /* Runs a shell command, which ends in the start of $TYP0, in a new workspace; *fd is its terminal, or its output when it has none. */
@@ -262,6 +304,7 @@ static int shows(int fd, const char *text, int seconds) {
         if (length + sizeof fresh >= sizeof seen) length -= sizeof seen / 2, memmove(seen, seen + sizeof seen / 2, length);
         known = text && length > strlen(text) ? length - strlen(text) : 0;
         length = keep_text(length, fresh, n);
+        leaked |= strstr(seen, "access-1-") || strstr(seen, "access-2-") || strstr(seen, "refresh-");
         if (text && strstr(seen + known, text)) return 1;
     }
     snprintf(ending, sizeof ending, "nothing of it after %d s", seconds);
@@ -313,9 +356,10 @@ static void type(int fd, const char *keys) {
     if (write(fd, keys, strlen(keys)) < 0) perror("the terminal");
 }
 
+#define WIRE "export TYP0_WIRE=1; "
 /* Starts a session in which everything is allowed. */
 static pid_t open_session(const char *name, const char *before, int *fd) {
-    char command[512];
+    char command[2048];
     snprintf(command, sizeof command, "%sexec \"$TYP0\" --mode full", before);
     pid_t pid = start(name, command, 1, fd);
     check(shows(*fd, "/help", 20), "the first frame shows", seen);
@@ -411,6 +455,119 @@ static void page(void) {
     ask("page", "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a task fetches a page");
     check(strstr(last_request, "café €") != NULL, "characters that the page writes as numbers and names arrive", results());
 }
+
+/* HTTP and TLS without libcurl, which macOS only tries when TYP0_WIRE is 1. */
+static void fetch(const char *name, const char *on, const char *path, const char *want, const char *what) {
+    char calls[1024], command[128];
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"http://127.0.0.1:%d/%s\\\"}") FINISH("tool_calls"), port, path);
+    snprintf(command, sizeof command, "%sexec \"$TYP0\" ask --mode full 'read the page'", on);
+    ask(name, command, calls, ANSWER, 0, *on ? "a task fetches a page over the wire" : "and through libcurl");
+    check(strstr(last_request, want) != NULL, what, results());
+}
+static void moved(void) { fetch("curl-moved", "", "moved", "leads to a local address", "a redirect to a local address is not followed"); }
+#ifdef __APPLE__
+/* The start of a TLS 1.2 handshake with a certificate of 96 KB that nobody signed: 4000 names in its issuer, and 3000 entries relative to that. */
+static void *serve_greedy(void *arg) {
+    static unsigned char flight[98000], *to = flight;
+#define PUT(bytes) (memcpy(to, bytes, sizeof bytes - 1), to += sizeof bytes - 1)
+    PUT("\2\0\0\x2d\3\3"); memset(to, 7, 32); to += 32; PUT("\0\xc0\x2b\0\0\5\xff\1\0\1\0");
+    PUT("\x0b\1\x77\xd5\1\x77\xd2\1\x77\xcf" "\x30\x83\1\x77\xca" "\x30\x83\1\x77\xae" "\xa0\3\2\1\2" "\2\1\1" "\x30\x0a\6\x08\x2a\x86\x48\xce\x3d\4\3\2");
+    PUT("\x30\x82\xbb\x80");
+    for (int i = 0; i < 4000; i++) PUT("\x31\x0a\x30\x08\6\3\x55\4\3\x0c\1a");
+    PUT("\x30\x1e\x17\x0d" "250101000000Z\x17\x0d" "400101000000Z" "\x30\0");
+    PUT("\x30\x59\x30\x13\6\7\x2a\x86\x48\xce\x3d\2\1\6\x08\x2a\x86\x48\xce\x3d\3\1\7\3\x42\0\4"); memset(to, 9, 64); to += 64;
+    PUT("\xa3\x82\xbb\x95\x30\x82\xbb\x91\x30\x82\xbb\x8d\6\3\x55\x1d\x1f\4\x82\xbb\x84\x30\x82\xbb\x80");
+    for (int i = 0; i < 3000; i++) PUT("\x30\x0e\xa0\x0c\xa1\x0a\x30\x08\6\3\x55\4\3\x0c\1b");
+    PUT("\x30\x0a\6\x08\x2a\x86\x48\xce\x3d\4\3\2" "\3\x09\0\x30\6\2\1\1\2\1\1");
+#undef PUT
+    for (int client; (client = accept((int)(long)arg, NULL, NULL)) >= 0; close(client)) {
+        char hello[4096];
+        if (read(client, hello, sizeof hello) <= 0) continue;
+        for (long n, left = to - flight; left > 0; left -= n) {
+            n = left < 16000 ? left : 16000;
+            unsigned char record[16005] = {0x16, 3, 3, (unsigned char)(n >> 8), (unsigned char)n};
+            memcpy(record + 5, to - left, (size_t)n);
+            if (write(client, record, (size_t)n + 5) < 0) break;
+        }
+        usleep(500000);
+    }
+    return NULL;
+}
+/* The hello of TLS 1.2, and then a handshake in pieces of one byte that says nothing, for 10 seconds or until the client has enough. */
+static _Atomic int flooded = -1; /* the seconds it took */
+static void *serve_flood(void *arg) {
+    static const char HELLO[] = "\x16\3\3\0\x31\2\0\0\x2d\3\3" "a client looks at none of these.\0\xc0\x2b\0\0\5\xff\1\0\1\0";
+    static char pieces[6 * 10000];
+    for (size_t i = 0; i < sizeof pieces; i += 6) memcpy(pieces + i, "\x16\3\3\0\1\0", 6);
+    for (int client; (client = accept((int)(long)arg, NULL, NULL)) >= 0; close(client)) {
+        char hello[4096];
+        if (read(client, hello, sizeof hello) <= 0 || flooded >= 0) continue;
+        time_t start = time(NULL);
+        long sent = write(client, HELLO, sizeof HELLO - 1);
+        while (sent > 0 && time(NULL) - start < 10) sent = write(client, pieces, sizeof pieces);
+        flooded = (int)(time(NULL) - start);
+    }
+    return NULL;
+}
+/* What a server can do that has no certificate, or anybody on the way to one that has. */
+static void hostile(void) {
+    char calls[1024];
+    fetch("wire-hollow", WIRE, "hollow", "cannot be unpacked", "one that unpacks to nothing for ever comes to an end");
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"https://127.0.0.1:%d/\\\"}") FINISH("tool_calls"), listen_with(serve_greedy));
+    ask("wire-greedy", WIRE "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a certificate that nobody signed ends no task");
+    check(usage.ru_maxrss < 64 << 20, "nor does it take the memory of the machine", "more than 64 MB");
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"https://127.0.0.1:%d/\\\"}") FINISH("tool_calls"), listen_with(serve_flood));
+    ask("wire-flood", WIRE "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "nor does a handshake without end");
+    check(flooded >= 0 && flooded < 3, "which is soon given up", "nothing else could happen for 10 s");
+}
+static void wire(void) {
+    int fd;
+    static const char TASK[] = WIRE "exec \"$TYP0\" ask --mode full 'say hello'", *const WAYS[] = {"with a length", "in chunks that cut everything", "until the server closes"};
+    for (way = USUAL; way <= OLD; way++) {
+        char name[16], what[80];
+        snprintf(name, sizeof name, "wire-%d", way);
+        snprintf(what, sizeof what, "the wire reads an answer %s", WAYS[way]);
+        ask(name, TASK, CALLS, ANSWER, 0, what);
+        check(strstr(seen, "Smoke** test finished.") != NULL, "all of it", seen);
+        check(usage.ru_maxrss < 6 << 20, "libcurl stays out of memory", "more than 6 MB");
+    }
+    way = FORGETFUL;
+    connections = 0;
+    ask("wire-dead", TASK, CALLS, ANSWER, 0, "a connection that died between two requests ends no task");
+    check(strstr(seen, "trying again\n") != NULL, "it says so and tries again at once", seen);
+    check(connections == 2, "on a new connection", seen);
+    way = USUAL;
+    fetch("wire-page", WIRE, "page", "café €", "its text arrives");
+    fetch("wire-packed", WIRE, "packed", "packed café", "its text arrives unpacked");
+    fetch("wire-moved", WIRE, "moved", "leads to a local address", "a redirect to a local address is not followed");
+    refusal = "429 Too Many Requests\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: Sun, 06 Nov 1994 08:50:17 GMT\r\n\r\n{\"error\":{\"message\":\"slow down\"}}";
+    first_reply = last_reply = ANSWER;
+    pid_t pid = start("wire-later", TASK, 0, &fd);
+    check(shows(fd, "trying again in 40s", 10), "a date tells when to come back", seen);
+    kill(pid, SIGINT);
+    leaves_with(130, pid, fd, 10);
+    refusal = NULL;
+    ask("wire-each", WIRE "seq 40 > lines; exec \"$TYP0\" each -j 40 --mode full 'do {}' < lines", ANSWER, ANSWER, 0, "40 agents share the wire");
+    pid = open_session("wire-session", WIRE, &fd);
+    pause_ms = 400;
+    type(fd, "first\r");
+    check(shows(fd, "Smoke", 10), "an answer comes word by word", seen);
+    type(fd, "\33");
+    check(shows(fd, "Cancelled", 5), "esc ends it", seen);
+    pause_ms = 0;
+    type(fd, "second\r");
+    check(shows(fd, "finished.", 10), "the next one comes whole", seen);
+    close_session(pid, fd);
+    static const char *const REASONS[][2] = {{WIRE, "own connections"}, {"export TYP0_WIRE=0; ", "through libcurl: TYP0_WIRE is "}, {WIRE "export all_proxy=http://127.0.0.1:1; ", "through libcurl: a proxy is set"}};
+    for (size_t i = 0; i < sizeof REASONS / sizeof *REASONS; i++) {
+        char name[16], command[200];
+        snprintf(name, sizeof name, "wire-why-%zu", i);
+        snprintf(command, sizeof command, "%sexport TYP0_RELEASES=${TYP0_BASE_URL%%/v1}; \"$TYP0\" doctor --json; exit 0", REASONS[i][0]);
+        ask(name, command, ANSWER, ANSWER, 0, "the doctor");
+        check(strstr(seen, "\"name\":\"network\"") && strstr(seen, REASONS[i][1]), "it says which way the requests go, and why", seen);
+    }
+}
+#endif
 
 static void comment(void) {
     int fd;
@@ -566,6 +723,29 @@ static void earlier(void) {
     check(strstr(last_request, "old summary") && strstr(last_request, "old prompt") && strstr(last_request, "old result") && strstr(last_request, "a/b"),
           "the model gets all of it, and the model and effort of the settings count", last_request);
     check(strstr(file("earlier-home/.typ0/config.json"), "\"own\":[1]") != NULL, "the settings stay as they were", file("earlier-home/.typ0/config.json"));
+}
+
+/* Up to 0.1.0 there was a tool `script`: its calls stay in the sessions, and a model that has seen one may call it again. */
+static void script(void) {
+    int fd;
+    ask("script-call", "exec \"$TYP0\" ask --mode full 'say hello'", CALL("0", "script", "{\\\"steps\\\":[]}") FINISH("tool_calls"), ANSWER, 0,
+        "a task goes on after a call of the old tool script");
+    check(strstr(last_request, "unknown tool") && !strstr(last_request, "\"name\":\"script\",\"description\""), "the model hears that there is none", last_request);
+    pid_t pid = open_session("script", "mkdir -p ~/.typ0/sessions; "
+        "{ echo \"{\\\"id\\\":\\\"11pEYb4wS6XR\\\",\\\"cwd\\\":\\\"$PWD\\\",\\\"at_ms\\\":1,\\\"title\\\":\\\"old\\\"}\"; cat <<'END'\n"
+        "{\"role\":\"user\",\"text\":\"old prompt\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "{\"role\":\"assistant\",\"text\":\"\",\"reasoning\":\"\",\"calls\":[{\"id\":\"c1\",\"name\":\"script\",\"args\":\"{\\\"steps\\\":[{\\\"tool\\\":\\\"bash\\\",\\\"args\\\":{\\\"command\\\":\\\"echo two\\\"}}]}\"}],\"call_id\":\"\"}\n"
+        "{\"role\":\"tool\",\"text\":\"## bash\\ntwo\\n\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"c1\",\"row\":{\"at\":2,\"ok\":true,\"act\":7,\"added\":0,\"removed\":0,\"label\":\"Ran 2 steps\"}}\n"
+        "{\"role\":\"assistant\",\"text\":\"old answer\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "END\n} > ~/.typ0/sessions/11pEYb4wS6XR.jsonl; ", &fd);
+    type(fd, "/resume\r");
+    check(shows(fd, "old", 10), "/resume lists a session with a script call", seen);
+    type(fd, "\r");
+    check(shows(fd, "old answer", 10) && strstr(seen, "Ran 2 steps"), "it opens and shows the call", seen);
+    type(fd, "go on\r");
+    check(shows(fd, "finished.", 20), "it goes on", seen);
+    check(strstr(last_request, "echo two") && strstr(last_request, "## bash"), "the model gets the old call and its result", last_request);
+    close_session(pid, fd);
 }
 
 /* The release server answers everything with the same JSON, so the installer that it sends is none. */
@@ -768,7 +948,7 @@ static void late_key(void) {
     pid = open_session("late-yes", "", &fd);
     type(fd, "/mode ask\r");
     usleep(300000);
-    type(fd, "go\r/login\r");
+    type(fd, "go\r/login vercel\r");
     check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
     usleep(1500000);
     type(fd, "\33[200~vck_another-key\33[201~\r");
@@ -813,11 +993,14 @@ static void whose_key(void) {
     type(fd, "/logout\r");
     usleep(1500000);
     check(!strstr(file("whose-home/.typ0/config.json"), "vck_"), "no answer that comes late signs in again", file("whose-home/.typ0/config.json"));
-    type(fd, "/login anthropic sk-ant-a-key-that-is-for-somebody-else\r");
+    type(fd, "/login cohere co-a-key-that-is-for-somebody-else\r");
     check(shows(fd, "No provider has that name", 5), "a key for a name that is no provider goes nowhere", seen);
-    type(fd, "/login\r\33[200~ANTHROPIC_API_KEY=sk-ant-a-key-that-is-for-somebody-else\33[201~\r");
+    type(fd, "/login\r\33[200~COHERE_API_KEY=co-a-key-that-is-for-somebody-else\33[201~\r");
     check(shows(fd, "No provider has that name", 5), "nor does the line that sets it", seen);
-    type(fd, "\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
+    type(fd, "\33[200~sk-ant-a-key-that-is-pasted-at-the-wrong-question\33[201~\r");
+    check(shows(fd, "No answer from Anthropic", 5), "a key that says whose it is goes to no other server", seen);
+    usleep(500000);
+    type(fd, "/login\r\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
     check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"deepseek\":{\"api_key\":\"sk-a-key"), "the line of a provider that is known is for that one", file("whose-home/.typ0/config.json"));
     usleep(500000);
     type(fd, "/login\r");
@@ -838,7 +1021,7 @@ static void whose_key(void) {
     usleep(300000);
     refusal = NULL;
     type(fd, "/login openrouter\r");
-    check(shows(fd, "API key for openrouter", 5), "esc leaves the question, however fast", seen);
+    check(shows(fd, "API key for OpenRouter", 5), "esc leaves the question, however fast", seen);
     type(fd, "continue\r");
     check(shows(fd, "goes out once the key works", 5), "a word is a prompt and no key", seen);
     check(!strstr(file("whose-home/.typ0/config.json"), "continue"), "nothing saves it", file("whose-home/.typ0/config.json"));
@@ -846,10 +1029,12 @@ static void whose_key(void) {
     usleep(200000);
     type(fd, "\25/logout corp\r");
     check(shows(fd, "Signed out", 5) && !strstr(file("whose-home/.typ0/config.json"), "sk-corp"), "/logout takes a name", file("whose-home/.typ0/config.json"));
+    type(fd, "\25\33[200~sk-or-v1-a-key-that-is-pasted-as-a-prompt\33[201~\r");
+    check(shows(fd, "No answer from OpenRouter", 5) && !strstr(seen, "sk-or-"), "a key that is sent as a prompt is for its provider, and does not show", seen);
     type(fd, "\25");
     close_session(pid, fd);
-    check(!strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
-    check(!strstr(last_request, "sk-corp"), "and none into a prompt", last_request);
+    check(!strstr(keys_sent, "co-a-key") && !strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
+    check(!strstr(last_request, "sk-corp") && !strstr(last_request, "sk-or-"), "and none into a prompt", last_request);
     /* A turn that ends returns the prompts that waited for it, but not above a /login that is being written. */
     refusal = "402 Payment Required\r\n\r\n{}";
     pause_ms = 1000;
@@ -865,7 +1050,7 @@ static void whose_key(void) {
     refusal = NULL;
     type(fd, "\25/mode ask\r");
     usleep(300000);
-    type(fd, "three\r/login\r");
+    type(fd, "three\r/login vercel\r");
     check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
     usleep(3000000);
     type(fd, "\33");
@@ -887,6 +1072,230 @@ static void broken(void) {
     check(strstr(last_request, "\"name\":\"bash__x__\"") != NULL, "its name goes back in letters that every provider takes", last_request);
 }
 
+#define SAYS(type, rest) "event: " type "\ndata: {\"type\":\"" type "\"," rest "}\n\n"
+#define THOUGHT "\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"sealed-by-the-server\""
+#define WORDS "\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"I write it.\"}]"
+#define WRITES(end) SAYS("response.output_item.added", "\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"write\",\"arguments\":\"\"}") \
+    SAYS("response.function_call_arguments.delta", "\"output_index\":2,\"delta\":\"{\\\"path\\\":\\\"hello.txt\\\",\"") \
+    SAYS("response.function_call_arguments.delta", "\"output_index\":2,\"delta\":\"\\\"content\\\":\\\"hello" end "\"")
+#define USED "\"usage\":{\"input_tokens\":1200,\"input_tokens_details\":{\"cached_tokens\":1000},\"output_tokens\":7}"
+
+/* A server that speaks the Responses API. */
+static void responses(void) {
+    static const char SETUP[] = "mkdir ~/.typ0; echo '{\"model\":\"corp/m\",\"effort\":\"low\",\"providers\":{\"corp\":{\"base_url\":\"'$TYP0_BASE_URL'\",\"api_key\":\"sk-of-the-smoke-test\",\"api\":\"responses\"}}}' > ~/.typ0/config.json; "
+                                "exec \"$TYP0\" ask --mode full --json 'write it'";
+    static const char TOOLS[] = SAYS("response.output_item.done", "\"output_index\":0,\"item\":{" THOUGHT "}")
+        SAYS("response.output_text.delta", "\"output_index\":1,\"delta\":\"I write it.\"") SAYS("response.output_item.done", "\"output_index\":1,\"item\":{" WORDS "}")
+        WRITES("\\\"}") SAYS("response.completed", "\"response\":{" USED "}");
+    static const char DONE[] = SAYS("response.output_text.delta", "\"output_index\":0,\"delta\":\"It is written.\"") SAYS("response.completed", "\"response\":{" USED "}");
+    keys_sent[0] = 0;
+    ask("responses", SETUP, TOOLS, DONE, 0, "a task over the Responses API ends with code 0");
+    check(!strcmp(file("responses/hello.txt"), "hello") && strstr(seen, "It is written.") && strstr(seen, "2000"), "its tool ran, its answer and its usage are there", seen);
+    check(strstr(keys_sent, "/v1/responses sk-of-the-smoke-test") && !strstr(keys_sent, "/chat/"), "the request went to its own address", keys_sent);
+    check(strstr(last_request, "{" THOUGHT "},{" WORDS "},{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"write\",") != NULL, "what the model thought, said and called goes back in its order", last_request);
+    check(strstr(last_request, "\"store\":false") && strstr(last_request, "{\"type\":\"function\",\"strict\":false,\"name\":\"read\",") && strstr(last_request, "\"effort\":\"low\""), "the server stores nothing and gets the tools", last_request);
+    ask("incomplete", SETUP, WRITES("") SAYS("response.incomplete", "\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}," USED "}"), DONE, 1, "a reply that always ends inside a call ends the task");
+    check(strstr(last_request, "reached the output limit") && !*file("incomplete/hello.txt"), "the model hears why, and no half call runs", last_request);
+    ask("failed", SETUP, SAYS("response.failed", "\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota.\"}}"), DONE, 1, "a reply that fails ends the task");
+    check(strstr(seen, "exceeded your current quota") != NULL, "and says why", seen);
+    refusal = "400 Bad Request\r\n\r\n{\"error\":{\"message\":\"Unsupported parameter: reasoning.summary\"}}";
+    ask("bare", SETUP, TOOLS, DONE, 1, "a server that refuses every request ends the task");
+    check(!strstr(last_request, "\"reasoning\"") && !strstr(last_request, "prompt_cache_key"), "after it was asked without the extras", last_request);
+}
+
+/* OpenAI as the server of an account: every refresh token is good once. */
+static struct { char nonce[64], answer[2048], verifier[80]; int issued, revoked, reused, over, limit, keep, no_plan; const char *refused; } plan;
+static pthread_mutex_t plan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void url_base64(char *out, const char *text) {
+    static const char DIGITS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    unsigned held = 0, bits = 0;
+    for (; *text; text++) for (held = held << 8 | (unsigned char)*text, bits += 8; bits >= 6; bits -= 6) *out++ = DIGITS[held >> (bits - 6) & 63];
+    if (bits) *out++ = DIGITS[held << (6 - bits) & 63];
+    *out = 0;
+}
+
+static const char *plan_server(const char *path, const char *body, const char *key) {
+    static char text[4096], id[512];
+    const char *answer = NULL;
+    pthread_mutex_lock(&plan_lock);
+    snprintf(text, sizeof text, "refresh_token=refresh-%d-of-the-smoke-test", plan.issued);
+    if (!strcmp(path, "/api/accounts/oauth/revoke")) plan.revoked += strstr(body, text + 8) != NULL, answer = "200 ";
+    else if (!strcmp(path, "/api/accounts/oauth/token")) {
+        int first = strstr(body, "grant_type=authorization_code") && strstr(body, "code=the-code") && strstr(body, "client_id=oaiapp_smoke") && strstr(body, "resource=https%3A%2F%2Fapi.openai.com%2Fv1");
+        if (first) snprintf(plan.verifier, sizeof plan.verifier, "%.43s", strstr(body, "code_verifier=") + 14);
+        if (!first && !strstr(body, text)) plan.reused++;
+        if (plan.over || (!first && !strstr(body, text))) answer = "400 {\"error\":\"invalid_grant\"}";
+        else {
+            char claims[256];
+            snprintf(claims, sizeof claims, "{\"iss\":\"https://auth.openai.com\",\"aud\":[\"oaiapp_smoke\"],\"sub\":\"user-1\",\"email\":\"smoke@example.com\",\"nonce\":\"%s\",\"exp\":%ld}", plan.nonce, (long)time(NULL) + 3600);
+            url_base64(id, claims);
+            plan.issued++;
+            /* The name of the refresh token says whether there is a new one. */
+            snprintf(plan.answer, sizeof plan.answer, "200 {\"access_token\":\"access-%d-of-the-smoke-test\",\"%s\":\"refresh-%d-of-the-smoke-test\",\"expires_in\":3600,\"scope\":\"openid%s\",\"id_token\":\"e30.%s.c2ln\"}",
+                     plan.issued, plan.keep ? "nothing" : "refresh_token", plan.issued, plan.no_plan ? "" : " chatgpt.tokens.use.direct", id);
+            answer = plan.answer;
+        }
+    } else if (!strncmp(path, "/v1/", 4)) {
+        snprintf(text, sizeof text, "access-%d-of-the-smoke-test", plan.issued);
+        if (strcmp(key, text) || (plan.refused && !strcmp(plan.refused, key))) answer = "401 {\"detail\":\"no\"}";
+        else if (plan.limit && *body) answer = "429 {\"error\":{\"code\":\"subscription_sharing_usage_limit_exceeded\",\"message\":\"No.\"}}";
+    }
+    pthread_mutex_unlock(&plan_lock);
+    return answer;
+}
+
+/* The browser asks the door of the program; what it says. */
+static const char *browse(int door, const char *path) {
+    static char text[4096];
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)door), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int silent = socket(AF_INET, SOCK_STREAM, 0), fd = socket(AF_INET, SOCK_STREAM, 0);
+    size_t length = 0;
+    ssize_t n;
+    /* Browsers open one more than they need. */
+    if (connect(silent, (void *)&address, sizeof address) || connect(fd, (void *)&address, sizeof address)) length = 0;
+    else {
+        dprintf(fd, "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", path);
+        while (length < sizeof text - 1 && (n = read(fd, text + length, sizeof text - 1 - length)) > 0) length += (size_t)n;
+    }
+    text[length] = 0;
+    close(silent);
+    close(fd);
+    return text;
+}
+
+static void value_of(char *out, size_t size, const char *text, const char *name) {
+    const char *from = strstr(text, name);
+    snprintf(out, size, "%.*s", from ? (int)strcspn(from + strlen(name), "&\r\n \"") : 0, from ? from + strlen(name) : "");
+}
+
+static void end_token(const char *name) {
+    char command[256];
+    snprintf(command, sizeof command, "cd %s/%s-home/.typ0 && sed 's/\"expires\":[0-9]*/\"expires\":1/' chatgpt.json > new && cat new > chatgpt.json && rm new", root, name);
+    if (system(command)) perror(command);
+}
+
+/* A ChatGPT account instead of a key. */
+static void chatgpt(void) {
+#define SETUP "unset AI_GATEWAY_API_KEY; export SSH_CONNECTION=smoke TYP0_CHATGPT=$(echo $TYP0_BASE_URL | tr -dc 0-9:/ | cut -d: -f3 | cut -d/ -f1); "
+    static const char DONE[] = SAYS("response.output_text.delta", "\"output_index\":0,\"delta\":\"It is written.\"") SAYS("response.completed", "\"response\":{" USED "}");
+    char page[64], path[400], state[80], challenge[80], command[600], *text = malloc(4096);
+    struct stat facts;
+    int fd, door = 0;
+    memset(&plan, 0, sizeof plan);
+    account = plan_server;
+    keys_sent[0] = 0;
+    models = "{\"models\":[{\"slug\":\"gpt-smoke\",\"display_name\":\"Smoke\",\"visibility\":\"list\",\"context_window\":200000,\"input_modalities\":[\"text\",\"image\"]},{\"slug\":\"gpt-secret\",\"visibility\":\"hide\"}]}";
+    first_reply = WRITES("\\\"}") SAYS("response.completed", "\"response\":{" USED "}");
+    last_reply = DONE;
+    pid_t pid = open_session("chatgpt", SETUP, &fd);
+    usleep(300000);
+    type(fd, "\33");
+    usleep(300000);
+    type(fd, "/login chatgpt\r");
+    check(shows(fd, "ssh -L", 5) && sscanf(strstr(seen, "http://127.0.0.1:"), "http://127.0.0.1:%d%63[^ \r\n]", &door, page) == 2, "/login chatgpt shows a short address on this computer", seen);
+    check(strstr(browse(door, "/auth/callback?code=stolen&state=guessed&client_id=x"), " 404 ") && strstr(browse(door, "/favicon.ico"), " 404 "), "an answer with another state is none", seen);
+    strcpy(text, browse(door, page));
+    value_of(state, sizeof state, text, "&state=");
+    value_of(challenge, sizeof challenge, text, "&code_challenge=");
+    value_of(plan.nonce, sizeof plan.nonce, text, "&nonce=");
+    check(strstr(text, " 302 ") && strstr(text, "/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=typ0&ext_agent_host_id=urn%3Auuid%3A") &&
+          strstr(text, "chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&") && strlen(state) == 43, "it leads to OpenAI, which hears who asks", text);
+    value_of(path, sizeof path, text, "&ext_agent_host_id=urn%3Auuid%3A");
+    check(strspn(path, "0123456789abcdef-") == 36 && !path[36] && path[14] == '4', "from a computer with a name of its own", path);
+    snprintf(path, sizeof path, "/auth/callback?code=the-code&scope=openid&state=%s&client_id=oaiapp_smoke", state);
+    check(strstr(browse(door, path), "close this page") != NULL, "the browser can go", seen);
+    check(shows(fd, "chatgpt/gpt-smoke", 10) && strstr(seen, "the plan of smoke@example.com") && !strstr(seen, "gpt-secret"), "the account is connected and shows its models", seen);
+    snprintf(command, sizeof command, "[ \"$(printf %%s '%s' | openssl dgst -sha256 -binary | openssl base64 -A | tr '+/' '-_' | tr -d =)\" = '%s' ]", plan.verifier, challenge);
+    check(!system(command), "the code was asked for with the secret behind the challenge", command);
+    usleep(1200000); /* the list has just opened */
+    type(fd, "\r");
+    usleep(300000);
+    type(fd, "write it\r");
+    check(shows(fd, "It is written.", 10) && strstr(seen, "on your ChatGPT plan"), "a turn runs on the plan", seen);
+    check(strstr(last_request, "{\"type\":\"namespace\",\"name\":\"typ0\",") && strstr(last_request, "\"name\":\"write\",\"namespace\":\"typ0\"") && !strstr(last_request, "\"role\":\"system\""), "its tools come in a group", last_request);
+    check(strstr(keys_sent, "/v1/responses access-1-of-the-smoke-test") != NULL, "with the token of the account", keys_sent);
+    snprintf(text, 4096, "%s", file("chatgpt-home/.typ0/chatgpt.json"));
+    check(!stat(in_root("chatgpt-home/.typ0/chatgpt.json"), &facts) && (facts.st_mode & 0777) == 0600, "the tokens are in a file for the user alone", text);
+    end_token("chatgpt");
+    type(fd, "again\r");
+    check(shows(fd, "It is written.", 10) && plan.issued == 2 && strstr(keys_sent, "/v1/responses access-2-"), "a token that has ended is renewed before the request", keys_sent);
+    plan.refused = "access-2-of-the-smoke-test";
+    type(fd, "once more\r");
+    check(shows(fd, "It is written.", 10) && plan.issued == 3, "one that is refused is renewed once", keys_sent);
+    plan.limit = 1;
+    type(fd, "and more\r");
+    check(shows(fd, "chatgpt.com/settings/usage", 5), "a plan that is used up ends the turn at once and says where to look", seen);
+    plan.limit = 0;
+    close_session(pid, fd);
+    end_token("chatgpt");
+    if (getuid()) {
+        int had = plan.issued;
+        snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; chmod 500 ~/.typ0; \"$TYP0\" ask hello; code=$?; chmod 700 ~/.typ0; exit $code", SETUP, root);
+        ask("chatgpt-full", command, first_reply, DONE, 1, "a file that cannot take a new token ends the task");
+        check(plan.issued == had && strstr(seen, "chatgpt.json cannot be written"), "before the old token is used up", seen);
+    }
+    snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; for i in 1 2 3 4; do \"$TYP0\" ask --mode full hello & all=\"$all $!\"; done; for one in $all; do wait $one || bad=1; done; [ -z \"$bad\" ]", SETUP, root);
+    int before = plan.issued;
+    ask("chatgpt-four", command, first_reply, DONE, 0, "four programs at once end with code 0");
+    check(plan.issued == before + 1 && !plan.reused, "and only one of them renewed the token", seen);
+    end_token("chatgpt");
+    plan.over = 1;
+    snprintf(command, sizeof command, "%scp -R %s/chatgpt-home/.typ0 ~/.typ0; exec \"$TYP0\" ask hello", SETUP, root);
+    ask("chatgpt-over", command, first_reply, DONE, 1, "a sign-in that OpenAI has ended ends the task");
+    check(strstr(seen, "/login chatgpt") && !strstr(file("chatgpt-over-home/.typ0/chatgpt.json"), "of-the-smoke-test"), "it says what to do and forgets the tokens", seen);
+    plan.over = 0;
+    plan.keep = 1;
+    snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; exec \"$TYP0\" ask hello", SETUP, root);
+    ask("chatgpt-keep", command, first_reply, DONE, 0, "an answer without a new refresh token will do");
+    snprintf(path, sizeof path, "\"refresh\":\"refresh-%d-", plan.issued - 1);
+    check(!strstr(seen, "of-the-smoke-test") && strstr(file("chatgpt-home/.typ0/chatgpt.json"), path), "the old one stays, and nobody sees the answer", seen);
+    plan.keep = 0;
+    plan.issued--; /* that one is still good */
+    /* As if they were from OpenAI itself. The proxy is there to keep the request in. */
+    snprintf(command, sizeof command, "%sexport https_proxy=http://127.0.0.1:1; cp -R %s/chatgpt-home/.typ0 ~/.typ0; sed 's/\"server\"/\"was\"/; s/\"expires\":[0-9]*/\"expires\":1/' ~/.typ0/chatgpt.json > new; cat new > ~/.typ0/chatgpt.json; \"$TYP0\" ask hello & sleep 3; kill $!; grep -q refresh- ~/.typ0/chatgpt.json", SETUP, root);
+    int sent = plan.issued + plan.reused;
+    keys_sent[0] = 0;
+    ask("chatgpt-real", command, first_reply, DONE, 0, "a server for tests is asked");
+    check(plan.issued + plan.reused == sent && !*keys_sent, "but gets no tokens of OpenAI", keys_sent);
+    pid = start("chatgpt-out", (snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; exec \"$TYP0\"", SETUP, root), command), 1, &fd);
+    check(shows(fd, "/help", 20), "the first frame shows", seen);
+    type(fd, "/logout chatgpt\r");
+    check(shows(fd, "Signed out of ChatGPT", 10) && plan.revoked == 1 && !strstr(file("chatgpt-home/.typ0/chatgpt.json"), "of-the-smoke-test") && strstr(file("chatgpt-home/.typ0/chatgpt.json"), "oaiapp_smoke"), "/logout ends it at OpenAI and here", seen);
+    type(fd, "/login chatgpt\r");
+    check(shows(fd, "ssh -L", 5) && sscanf(strstr(seen, "http://127.0.0.1:"), "http://127.0.0.1:%d%63[^ \r\n]", &door, page) == 2, "the next sign-in", seen);
+    strcpy(text, browse(door, page));
+    check(strstr(text, "?client_id=oaiapp_smoke&ext_agent_host_id=") && !strstr(text, "agent_name_hint"), "is the same client for OpenAI", text);
+    value_of(state, sizeof state, text, "&state=");
+    snprintf(path, sizeof path, "/auth/callback?error=access_denied&state=%s", state);
+    browse(door, path);
+    check(shows(fd, "did not allow it", 5) && !*browse(door, page), "a no in the browser ends it and closes the door", seen);
+    for (plan.no_plan = 1;; plan.no_plan = 0) {
+        type(fd, "\33");
+        usleep(600000);
+        type(fd, "/login chatgpt\r");
+        check(shows(fd, "ssh -L", 5) && sscanf(strstr(seen, "http://127.0.0.1:"), "http://127.0.0.1:%d%63[^ \r\n]", &door, page) == 2, "one more", seen);
+        strcpy(text, browse(door, page));
+        if (!plan.no_plan) break;
+        value_of(state, sizeof state, text, "&state=");
+        value_of(plan.nonce, sizeof plan.nonce, text, "&nonce=");
+        snprintf(path, sizeof path, "/auth/callback?code=the-code&state=%s", state);
+        browse(door, path);
+        check(shows(fd, "did not allow typ0 to use its plan", 10) && !strstr(file("chatgpt-home/.typ0/chatgpt.json"), "of-the-smoke-test"), "a sign-in without the plan leaves no tokens", seen);
+    }
+    check(strstr(text, "?client_id=oaiapp_smoke&prompt=consent&") != NULL, "the next one asks for it again", text);
+    type(fd, "\33");
+    usleep(600000);
+    type(fd, "/logout chatgpt\r");
+    check(shows(fd, "Signed out of ChatGPT", 10) && !strstr(file("chatgpt-home/.typ0/chatgpt.json"), "oaiapp_smoke") && strstr(file("chatgpt-home/.typ0/chatgpt.json"), "urn:uuid:"), "a second /logout forgets the account, but not the computer", seen);
+    close_session(pid, fd);
+    check(!leaked, "no token was on the screen", seen);
+    snprintf(command, sizeof command, "! grep -rlE '(access|refresh)-[0-9]+-of-the-smoke-test' %s/chatgpt-home %s/chatgpt", root, root);
+    check(!system(command), "nor is one in any file", command);
+    account = NULL;
+    free(text);
+}
+
 static void endless(void) {
     int fd;
     first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"yes\\\"}") FINISH("tool_calls");
@@ -904,7 +1313,7 @@ static void sign_in(void) {
     int fd;
     pid_t pid = open_session("login", "", &fd);
     type(fd, "/login\r");
-    check(shows(fd, "Paste your API key", 5), "/login asks for a key", seen);
+    check(shows(fd, "Another OpenAI-compatible server", 5), "/login shows the providers", seen);
     type(fd, "sk-smoke\r");
     check(shows(fd, "key saved", 10) && !strstr(seen, "sk-smoke"), "the key is saved and not shown", seen);
     type(fd, "\33[A");
@@ -912,17 +1321,57 @@ static void sign_in(void) {
     close_session(pid, fd);
 }
 
-static int refused_fd;
+/* A server of the user, from the list to its first answer, and in one line. */
+static void connect_server(void) {
+    char line[160], saved[160];
+    int fd;
+    models = "{\"data\":[{\"id\":\"embed-model\"},{\"id\":\"house-model\",\"max_model_len\":65536}]}";
+    first_reply = last_reply = ANSWER;
+    keys_sent[0] = 0;
+    pid_t pid = open_session("connect", "", &fd);
+    type(fd, "/connect\r");
+    check(shows(fd, "Another OpenAI-compatible server", 5), "/connect shows the providers", seen);
+    type(fd, "\33[A\r");
+    check(shows(fd, "The address of the server", 5), "the last one asks for an address", seen);
+    snprintf(line, sizeof line, "http://127.0.0.1:%d work", port);
+    type(fd, line);
+    check(shows(fd, line, 5), "which shows while it is typed", seen);
+    type(fd, "\r");
+    check(shows(fd, "API key for work", 5), "then for a key", seen);
+    type(fd, "\33[200~wk-a-key-of-the-smoke-test\33[201~\r");
+    check(shows(fd, "work/house-model", 10) && strstr(seen, "1 model") && !strstr(seen, "wk-a-key"), "then it lists the models that can chat", seen);
+    usleep(500000); /* an enter right after it would be one for the question */
+    type(fd, "\r");
+    check(shows(fd, "Model set to house-model", 5), "enter takes one", seen);
+    type(fd, "hi\r");
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"model\":\"house-model\""), "and the prompt goes there", last_request);
+    snprintf(saved, sizeof saved, "{\"providers\":{\"work\":{\"base_url\":\"http://127.0.0.1:%d/v1\",\"api_key\":\"wk-a-key-of-the-smoke-test\"}},\"model\":\"work/house-model\"}", port);
+    check(strstr(file("connect-home/.typ0/config.json"), saved) != NULL, "the settings have the server, its key and the model", file("connect-home/.typ0/config.json"));
+    check(strstr(keys_sent, "/v1/models wk-a-key") && !strstr(keys_sent, "/chat/completions smoke"), "its key goes to it and the key of the gateway does not", keys_sent);
+    close_session(pid, fd);
+    ask("connect-line", "\"$TYP0\" login --url $TYP0_BASE_URL --name work wk-another -m house-model && cat ~/.typ0/config.json && exec \"$TYP0\" ask hello", ANSWER, ANSWER, 0, "one line does the same");
+    check(strstr(seen, "API key saved") && strstr(seen, "\"api_key\":\"wk-another\"}},\"model\":\"work/house-model\"") && strstr(last_request, "\"model\":\"house-model\""), "with the model that is the default from now on", seen);
+    ask("connect-nobody", "exec \"$TYP0\" login --name nobody nb-a-key-of-the-smoke-test", ANSWER, ANSWER, 2, "a name without an address is wrong usage");
+    models = MODELS;
+}
+
+static int refused_fd[2];
 static time_t refused_at;
 
 static void start_refused(void) {
     refused_at = time(NULL);
-    refused_pid = start("refused", "TYP0_BASE_URL=http://127.0.0.1:1/v1 exec \"$TYP0\" ask hello", 0, &refused_fd);
+    refused_pid[0] = start("refused", "TYP0_BASE_URL=http://127.0.0.1:1/v1 exec \"$TYP0\" ask hello", 0, &refused_fd[0]);
+    /* On a busy machine the no comes while the program still asks for the connection, and then no event tells of it. */
+    refused_pid[1] = start("refused-wire", WIRE "export TYP0_BASE_URL=http://127.0.0.1:1/v1; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \"$TYP0\" ask hello & all=\"$all $!\"; done; "
+                           "(sleep 24; kill $all) >/dev/null 2>&1 & guard=$!; for one in $all; do wait $one; [ $? = 1 ] || bad=1; done; kill $guard; [ $bad ] && exit 9; exit 1", 0, &refused_fd[1]);
 }
 
 static void refused(void) {
-    int left = 25 - (int)(time(NULL) - refused_at);
-    check(leaves_with(1, refused_pid, refused_fd, left > 0 ? left : 0), "a host that refuses the connection ends with code 1 within 25 s", seen);
+    for (int i = 0; i < 2; i++) {
+        int left = 25 - (int)(time(NULL) - refused_at);
+        check(leaves_with(1, refused_pid[i], refused_fd[i], left > 0 ? left : 0),
+              i ? "over the wire too, 16 of them at once" : "a host that refuses the connection ends with code 1 within 25 s", seen);
+    }
 }
 
 static void starts(void) {
@@ -955,10 +1404,14 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"picker", picker}, {"signed-out", signed_out}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
-    {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
+#ifdef __APPLE__
+    {"wire", wire},
+    {"hostile", hostile},
+#endif
+    {"headless", headless}, {"interactive", interactive}, {"picker", picker}, {"signed-out", signed_out}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
+    {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"script", script}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"chatgpt", chatgpt}, {"endless", endless}, {"login", sign_in}, {"connect", connect_server}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
@@ -969,13 +1422,15 @@ int main(int argc, char **argv) {
     }
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN); /* a client may leave before its answer */
-    start_gateway();
+    port = listen_with(accept_clients);
     for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
         pause_ms = with_escapes = 0;
+        way = USUAL;
         refusal = wanted_key = NULL;
         models = MODELS;
+        account = NULL;
         if (!setjmp(next_case)) CASES[i].run();
     }
     if (!ran) fprintf(stderr, "smoke: no case %s\n", argv[2]);

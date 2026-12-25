@@ -382,7 +382,7 @@ priv fn take_request(mut s: Server, id: str, method: str, params: str) needs { a
 }
 
 /// Why the model in use cannot be asked, "" when it can.
-priv fn problem(cfg: app.config.Config) -> str needs { std.sys.Env } {
+priv fn problem(cfg: app.config.Config) -> str needs { std.sys.Fs, std.sys.Env } {
     let why = app.providers.route(cfg, cfg.model).problem
     if why.is_empty() { why } else if app.providers.name_of(cfg, cfg.model).is_empty() { KEY_HINT.clone() } else { why.replace("/login", "${app.NAME} login") }
 }
@@ -808,7 +808,7 @@ priv fn put_commands(mut c: Client, x: Session) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// The catalog comes with the first session: the editor shows it, and it says how large the contexts are.
-priv fn start_models(mut s: Server) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
+priv fn start_models(mut s: Server) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if s.models_asked { return }
     s.models_asked = true
     s.catalog.start_all(s.cfg)
@@ -1026,8 +1026,8 @@ priv fn show_running(mut c: Client, mut x: Session) needs { app.sys.C } {
     for j in 0..x.agent.proc_jobs.len() {
         let size = x.agent.proc_jobs[j].output.head.len() + x.agent.proc_jobs[j].output.tail.len()
         let slot = x.agent.proc_jobs[j].slot
-        let id = if slot < x.agent.calls.len() { x.agent.calls[slot].id.clone() } else { x.agent.script_call.id.clone() }
-        let at = find_open(x, id) ?? continue
+        if slot >= x.agent.calls.len() { continue }
+        let at = find_open(x, x.agent.calls[slot].id) ?? continue
         if x.open[at].shown == size { continue }
         if early { x.more = true; continue }
         x.shown_ms = now

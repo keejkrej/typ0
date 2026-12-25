@@ -34,10 +34,11 @@ elif [ "$1" = list ]; then
     "$work/record" "$work/recorder" "$work/symbols" > "$work/ran"
     awk "$names"'
         # Signal handlers cannot wait for a block, and the allocator meets other sizes elsewhere: the first screen brings both. The network thread
-        # starts at the first key: its fault makes the launcher unpack what a prompt needs.
+        # starts at the first key: its fault makes the launcher unpack what a prompt needs. The gateway here has no TLS, which the first key needs too.
         function placed(group, name) {
             if (name ~ /^_(on_(wake|stop|fatal)_signal|proc_sigchld|sys_term_restore|term_cook|write_all_fd|bind_find)$/) return group == 1 ? 1 : 2
             if (name ~ /\$std\.rt\.(slab|buf|cache|str|arena)_/) return group == 1 ? 1 : 2
+            if (name ~ /^_(shake|judged?|start_judge|check_chain|tls_ready|settle|sys_wire_judged|on_address|sys_net_watch_child|find_name|step|usable|waiting)$/) return 3
             return name == "_lib_thread" ? 4 : group
         }
         $2 ~ /^_OUTLINED_FUNCTION_/ { next }

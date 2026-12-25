@@ -93,7 +93,33 @@ await patch("tui.blood", "ui.menu_kind == MENU_THEME && ui.scr.rows >= 34", "ui.
 const no = (what: string) => `${what}. Install typ0 to have it on your machine.`
 const failed = (what: string, label: string) => `app.types.ToolResult { ok: false, output: "${what}", act: .Other, label: "${label}" }`
 await patch("providers.blood", "save one, set AI_GATEWAY_API_KEY, or choose a model of your own server with /model.", "save one: https://vercel.com/ai-gateway makes them.")
-await patch("tui.blood", "esc not now; /model also has models on your own computer", "esc not now")
+// One provider: the list says where the others are, every other name, address or key is turned down before anything is sent or saved, and no
+// request can go to another server.
+await stub("login.blood", "pub fn items", `    [
+        app.menu.Item { name: app.providers.title(""), about: "the models of all vendors with one key", tail: if c.key.is_empty() { "" } else { "connected" } },
+        app.menu.Item { name: "Others, not on this page", about: "OpenAI, Anthropic, ChatGPT plans, Ollama, your own server", value: "openai" },
+    ]`)
+await patch("tui.blood", "    let name = whose.name\n    app_ask_key(mut ui, whose.clone())\n", `    if !whose.name.is_empty() || !whose.base.is_empty() {
+        app_notice_block(mut ui, app.web.ONLY, true)
+        ui.secret.set("")
+        return
+    }
+    let name = whose.name
+    app_ask_key(mut ui, whose.clone())
+`)
+await patch("tui.blood", "esc not now\", 14, MENU_LOGIN", "esc not now\", 2, MENU_LOGIN")
+await patch("tui.blood", "    ui.whose = whose\n", "    ui.whose = app.login.Account {}\n")
+await patch("tui.blood", "if rest == app.chatgpt.NAME {\n                ui.check = app.login.leave()", "if !rest.is_empty() {\n                app_notice_block(mut ui, app.web.ONLY, true)")
+await patch("commands.blood", "connect a provider: OpenAI, Anthropic, Ollama, your own server", "connect the Vercel AI Gateway")
+await stub("providers.blood", "pub fn server", "    Route { name: name.clone(), problem: app.web.ONLY }")
+await stub("providers.blood", "pub fn names", "    []")
+await stub("providers.blood", "pub fn Route.open", "    app.net.open(url, headers, body)")
+await stub("chatgpt.blood", "pub fn server", "    app.providers.Route { name: NAME, problem: app.web.ONLY }")
+await stub("chatgpt.blood", "pub fn sign_in", "    SignIn {}")
+await stub("chatgpt.blood", "pub fn SignIn.poll", "    .None")
+await stub("net.blood", "priv fn Call.renew", "    true")
+await stub("responses.blood", "pub fn body", "")
+await stub("responses.blood", "pub fn event", "")
 await patch("prompt.blood", '.Wasm => "Wasm"', '.Wasm => "none, this is a web page. Commands run in a small sh with ls, cat, head, tail, wc, sort, grep, find, echo, mkdir, touch, rm, cp and mv; no other program is there, and fetch reaches no site"')
 await stub("tui.blood", "priv fn app_aside", `    app_notice_block(mut ui, if line == "doctor" { "${no("/doctor looks at a machine, its programs and its network, and this is a web page. /status and /credits work here")}" } else { "${no("/race needs copies of the project and real tests, which this page does not have")}" }, true)`)
 await stub("tui.blood", "priv fn app_edit_outside", `    app_notice_block(mut ui, "${no("This page has no editor to open")}", true)`)

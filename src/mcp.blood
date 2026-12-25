@@ -50,10 +50,12 @@ pub struct Hub {
     req_id: u64 = 0
     now: u64 = 0
     deadline: u64 = 0
-    http_h: i32 = -1
+    net: app.net.Call = app.net.none()
+    /// Tells one connection from the next.
+    conn: u64 = 0
     /// How the answer comes: 0 not known yet, 1 as JSON, 2 as events.
     http_mode: u64 = 0
-    side: Vec<i32> = []
+    side: Vec<app.net.Call> = []
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     inbuf: std.bytes.Bytes = std.bytes.Bytes.new()
     sse: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -376,7 +378,7 @@ pub fn Hub.poll(mut h: Hub, now_ms: u64) -> Option<app.types.ToolResult> needs {
 
 pub fn Hub.timeout_ms(h: Hub, now_ms: u64) -> i32 needs { app.sys.C } {
     if h.phase == PH_IDLE { return -1 }
-    if h.phase == PH_DONE { return 0 }
+    if h.phase == PH_DONE || (h.servers[h.idx].http && h.net.has_failed()) { return 0 }
     std.num.min(std.u64.saturating_sub(h.deadline, now_ms), if h.servers[h.idx].http { 2_000_000_000 } else { 5 }).to_i32()
 }
 
@@ -388,7 +390,7 @@ pub fn Hub.cancel(mut h: Hub) needs { app.sys.C } {
 }
 
 pub fn Hub.stop(mut h: Hub) needs { app.sys.C } {
-    for sh in std.mem.take(mut h.side) { app.sys.C.net_close(sh) }
+    for sh in move std.mem.take(mut h.side) { sh.close() }
     for i in 0..h.servers.len() {
         h.idx = i
         mcp_reset_server(mut h)
@@ -501,7 +503,7 @@ priv fn mcp_header_name(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Sends a message to the server over HTTP; `phase` is PH_IDLE when no request goes with it.
-priv fn mcp_post(h: Hub, phase: u64, msg: str) -> i32 needs { app.sys.C } {
+priv fn mcp_post(h: Hub, phase: u64, msg: str) -> app.net.Call needs { app.sys.C } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
     let old = h.servers[h.idx].era == 2
     bput(mut out, "Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: ")
@@ -516,7 +518,7 @@ priv fn mcp_post(h: Hub, phase: u64, msg: str) -> i32 needs { app.sys.C } {
     }
     bbyt(mut out, '\n')
     out.push_bytes(h.servers[h.idx].data.view_of())
-    app.sys.C.net_open(h.servers[h.idx].url, out.into_str_lossy(), msg)
+    app.net.open(h.servers[h.idx].url, out.into_str_lossy(), std.bytes.Bytes.from_vec(std.bytes.of_str(msg)))
 }
 
 /// Writes what waits for the server's stdin. False when that is closed.
@@ -532,10 +534,7 @@ priv fn mcp_flush(mut h: Hub) -> bool needs { app.sys.C } {
 }
 
 priv fn mcp_close_http(mut h: Hub) needs { app.sys.C } {
-    if h.http_h >= 0 {
-        app.sys.C.net_close(h.http_h)
-        h.http_h = -1
-    }
+    if h.net.is_open() { h.net.close() }
 }
 
 priv fn mcp_reset_server(mut h: Hub) needs { app.sys.C } {
@@ -554,8 +553,7 @@ priv fn mcp_reset_server(mut h: Hub) needs { app.sys.C } {
 priv fn mcp_side_send(mut h: Hub, msg: str) needs { app.sys.C } {
     if h.servers[h.idx].http {
         if h.servers[h.idx].era == 1 { return }
-        let sh = mcp_post(h, PH_IDLE, msg)
-        if sh >= 0 { h.side.push(sh) }
+        h.side.push(mcp_post(h, PH_IDLE, msg))
     } else if h.servers[h.idx].handle >= 0 {
         bput(mut h.out, msg)
         bbyt(mut h.out, '\n')
@@ -564,10 +562,9 @@ priv fn mcp_side_send(mut h: Hub, msg: str) needs { app.sys.C } {
 
 priv fn mcp_poll_side(mut h: Hub) needs { app.sys.C } {
     if h.side.is_empty() { return }
-    let keep: Vec<i32> = []
-    let buf: [u8; 512] = [0; 512]
-    for sh in std.mem.take(mut h.side) {
-        if app.sys.C.net_read(sh, mut buf) == 0 && app.sys.C.net_status(sh) == 0 { keep.push(sh) } else { app.sys.C.net_close(sh) }
+    let keep: Vec<app.net.Call> = []
+    for sh in move std.mem.take(mut h.side) {
+        if sh.status() == 0 { keep.push(move sh) } else { sh.close() }
     }
     h.side = keep
 }
@@ -602,8 +599,9 @@ priv fn mcp_send(mut h: Hub, phase: u64) -> str needs { app.sys.C } {
     h.deadline = h.now + if phase == PH_PROBE { TIMEOUT_PROBE } else if phase == PH_CALL { TIMEOUT_CALL } else { TIMEOUT_REQ }
     let msg = mcp_message(h)
     if http {
-        h.http_h = mcp_post(h, phase, msg)
-        return if h.http_h < 0 { "could not open connection" } else { "" }
+        h.net = mcp_post(h, phase, msg)
+        h.conn += 1
+        return ""
     }
     bput(mut h.out, msg)
     bbyt(mut h.out, '\n')
@@ -835,10 +833,10 @@ priv fn mcp_timeout(mut h: Hub) needs { app.sys.C } {
 /// Reads what has come, up to `cap` bytes. 0: there may be more, 1: that was the end, 2: it is too much.
 priv fn mcp_fill(mut h: Hub, cap: u64) -> u64 needs { app.sys.C } {
     let http = h.servers[h.idx].http
-    let from = if http { h.http_h } else { h.servers[h.idx].handle }
+    let from = h.servers[h.idx].handle
     let buf: [u8; 16384] = [0; 16384]
     loop {
-        let n = if http { app.sys.C.net_read(from, mut buf) } else { app.sys.C.mcp_read(from, mut buf) }
+        let n = if http { h.net.read(mut buf) } else { app.sys.C.mcp_read(from, mut buf) }
         if n <= 0 { return if n < 0 { 1 } else { 0 } }
         let room = cap - h.inbuf.len()
         h.inbuf.push_bytes(buf[0..std.num.min(n.to_u64(), room)])
@@ -875,25 +873,27 @@ priv fn mcp_poll_stdio(mut h: Hub) needs { app.sys.C } {
     if state == 1 && h.phase != PH_DONE && h.idx == idx && h.servers[idx].handle == hd { mcp_lose(mut h, "server closed connection", true) }
 }
 
+/// The connection of now, 0 without one.
+priv fn mcp_conn(h: Hub) -> u64 { if h.net.is_open() { h.conn } else { 0 } }
+
 /// Takes the collected event as a message. True when request `id` on connection `conn` still has no answer.
-priv fn mcp_event(mut h: Hub, id: u64, conn: i32) -> bool needs { app.sys.C } {
+priv fn mcp_event(mut h: Hub, id: u64, conn: u64) -> bool needs { app.sys.C } {
     if !h.sse.is_empty() { mcp_on_message(mut h, std.mem.take(mut h.sse).into_str_lossy()) }
-    h.req_id == id && h.phase != PH_DONE && h.http_h == conn
+    h.req_id == id && h.phase != PH_DONE && mcp_conn(h) == conn
 }
 
 priv fn mcp_poll_http(mut h: Hub) needs { app.sys.C } {
-    let conn = h.http_h
+    let conn = mcp_conn(h)
     let id = h.req_id
-    if conn < 0 {
+    if conn == 0 {
         mcp_lose(mut h, "connection lost", true)
         return
     }
-    let status = app.sys.C.net_status(conn)
+    let status = h.net.status()
     if status == 0 { return }
     if status < 0 {
-        let buf: [u8; 512] = [0; 512]
-        let n = app.sys.C.net_error(conn, mut buf)
-        mcp_lose(mut h, if n <= 0 { "Network error" } else { std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), 512)]) }, true)
+        let why = h.net.error()
+        mcp_lose(mut h, if why.is_empty() { "Network error" } else { why }, true)
         return
     }
     if h.phase == PH_NOTE && status >= 200 && status < 300 {
@@ -928,7 +928,7 @@ priv fn mcp_poll_http(mut h: Hub) needs { app.sys.C } {
         if state == 0 { return }
         h.sse = std.mem.take(mut h.inbuf)
         mcp_close_http(mut h)
-        if mcp_event(mut h, id, -1) { mcp_lost(mut h, "connection closed before response") }
+        if mcp_event(mut h, id, 0) { mcp_lost(mut h, "connection closed before response") }
         return
     }
     while mcp_line(mut h) is .Some(line) {

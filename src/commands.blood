@@ -37,6 +37,7 @@ pub fn parse(line: str) -> Option<(Command, str)> {
     if code == PARSE_NAMES.len() {
         if word == "continue" { code = 3 }
         else if word == "models" { code = 4 }
+        else if word == "connect" { code = 10 }
         else if word == "exit" || word == "q" { code = 20 }
     }
     let cmd: Command = match code {
@@ -92,7 +93,7 @@ priv const CMD_ABOUTS: [str; 29] = [
     "take back the last turn's file changes; /undo 3, /undo list", "bring back what /undo took", "show the working tree diff",
     "copy the latest reply", "summarize the conversation", "fork the session from an earlier prompt", "give the session a title",
     "write the conversation as Markdown", "create a project instructions file", "add a sentence to what every session starts with",
-    "several tries at once in copies, the first that passes a check wins", "list background jobs and stop one", "sign in to a provider",
+    "several tries at once in copies, the first that passes a check wins", "list background jobs and stop one", "connect a provider: OpenAI, Anthropic, Ollama, your own server",
     "sign out of a provider", "show the remaining gateway credits", "choose the color theme", "show configuration and session details",
     "check that everything works here", "show the session blood type", "show the version", "exit the session",
 ]

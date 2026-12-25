@@ -12,12 +12,13 @@ if [ "$kind" = macos ]; then tight=0; else tight=1; fi # as macos.c and linux.c 
 case "$kind" in
 macos)
     "$work/pack" macos "$in" "$work/payload" "${4:-}"
+    printf '\0' > "$work/place"
     cc -target arm64-apple-macosx15.0 -O2 -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables \
         -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin \
         -Wl,-dead_strip -Wl,-x -Wl,-no_function_starts -Wl,-no_exported_symbols -Wl,-no_source_version -Wl,-no_adhoc_codesign \
-        -Wl,-no_fixup_chains -Wl,-bind_at_load "-Wl,-sectcreate,__TEXT,__payload,$work/payload" ${LAUNCHER_FLAGS:-} "$here/macos.c" -o "$work/launcher"
+        -Wl,-no_fixup_chains -Wl,-bind_at_load "-Wl,-sectcreate,__TEXT,__payload,$work/place" ${LAUNCHER_FLAGS:-} "$here/macos.c" -o "$work/launcher"
     strip "$work/launcher" 2>/dev/null
-    "$work/pack" macos-finish "$work/launcher"
+    "$work/pack" macos-finish "$work/launcher" "$work/payload"
     ;;
 linux-*)
     if [ "$kind" = linux-x86_64 ]; then target=x86_64 emulation=elf_x86_64; else target=aarch64 emulation=aarch64linux; fi

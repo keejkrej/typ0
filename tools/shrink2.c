@@ -1,8 +1,9 @@
-// Three passes over textual LLVM IR that make typ0 smaller and that LLVM does not have.
+// Four passes over textual LLVM IR that make typ0 smaller and that LLVM does not have.
 //
 //   shrink2 std   IN.ll OUT.ll   the functions of csrc/std.c take the place of the std functions they are named after
 //   shrink2 slots IN.ll OUT.ll   constant texts stop being built on the stack, and locals that are never in use at the same time
 //                                share one place, which makes frames smaller and their offsets alike
+//   shrink2 texts IN.ll OUT.ll   the headers of constant texts are made at the start of the program instead of being packed
 //   shrink2 calls IN.ll OUT.ll   functions that many places call keep all registers, so that the callers move less out of the way
 //
 // Every name, type and attribute is read from the text, so an unknown form is left as it is.
@@ -1201,6 +1202,226 @@ static void share_slots(void) {
     fprintf(stderr, "shrink2: %d locals in %d places, %d constant texts\n", before, after, constant_count);
 }
 
+// ---- texts: the headers of constant texts are made when the program starts
+
+// A text is an address, a length and a capacity, which is 0 for a constant one. Packed, the addresses and lengths of 1500 of them take 4 KB,
+// although they follow from the texts, which lie one after the other with a zero behind each.
+typedef struct { Str raw; int at; } Text;  // as the IR writes it, without the zero at the end, and its place among all texts
+
+static Text *texts;
+static int text_count, text_cap, *headers, header_count, header_cap;
+static int words_size;
+
+// How many bytes stand between the quotes; -1 with a zero among them.
+static int plain_length(Str raw) {
+    int n = 0;
+    for (size_t i = 0; i < raw.len; i++, n++) {
+        if (raw.at[i] != '\\') continue;
+        if (raw.at[i + 1] == '0' && raw.at[i + 2] == '0') return -1;
+        i += 2;
+    }
+    return n;
+}
+
+// The text that a line defines, without the zero at its end.
+static bool text_of(Str line, Str *raw) {
+    const char *from = starts(line, S("@")) ? find(line, S(" constant [")) : 0;
+    if (!from) return false;
+    Str rest = skip(line, from + 11 - line.at);
+    while (rest.len && isdigit((unsigned char)*rest.at)) rest = skip(rest, 1);
+    if (same(rest, S(" x i8] zeroinitializer, align 1"))) return *raw = (Str){line.at, 0}, same((Str){from + 11, (size_t)(rest.at - from - 11)}, S("1"));
+    if (!starts(rest, S(" x i8] c\"")) || !starts(skip(rest, rest.len < 10 ? 0 : rest.len - 10), S("\", align 1"))) return false;
+    *raw = (Str){rest.at + 9, rest.len - 19};
+    if (raw->len >= 3 && !memcmp(raw->at + raw->len - 3, "\\00", 3)) raw->len -= 3;
+    return plain_length(*raw) >= 0;
+}
+
+static Map raws, by_raw; // from the name of a constant to its line; from a text to its number
+
+static int text_number(Str name, u64 length) {
+    int *line = look(&raws, name, false);
+    Str raw;
+    if (!line || !text_of(lines[*line], &raw) || (u64)plain_length(raw) != length) return -1;
+    int *known = look(&by_raw, raw.len ? raw : S("\\"), true);
+    if (*known < 0) {
+        PUSH(texts, text_count, text_cap, (Text){raw, words_size});
+        words_size += length + 1;
+        *known = text_count - 1;
+    }
+    return *known;
+}
+
+// The headers that a constant consists of: { ptr, i64, i64 } or <{ ptr, [16 x i8], ... }>. 0 when it is something else.
+static int read_headers(Str line, int *into, int most) {
+    const char *from = find(line, S(" constant "));
+    if (!from) return 0;
+    Str rest = trim((Str){from + 10, (size_t)(line.at + line.len - from - 10)}), type = type_at(rest);
+    bool packed = starts(type, S("<{ ptr, [16 x i8]")), single = same(type, S("{ ptr, i64, i64 }"));
+    if (!packed && !single) return 0;
+    Str body = trim(skip(rest, type.len));
+    const char *end = find(body, packed ? S(" }>") : S(" }"));
+    if (!end || !starts(body, packed ? S("<{ ") : S("{ "))) return 0;
+    body = (Str){body.at + (packed ? 3 : 2), (size_t)(end - body.at) - (packed ? 3 : 2)};
+    int n = 0;
+    while (trim(body).len) {
+        Str address = trim(next_part(&body)), length = trim(next_part(&body));
+        u64 bytes = 0;
+        if (n == most || !starts(address, S("ptr @"))) return 0;
+        if (single) {
+            if (!same(trim(next_part(&body)), S("i64 0"))) return 0;
+            bytes = number(skip(length, 4));
+        } else if (starts(length, S("[16 x i8] c\""))) {
+            // eight bytes of the length and eight zeros
+            Str raw = skip(length, 12);
+            u64 all[16];
+            for (int i = 0; i < 16; i++) {
+                if (*raw.at == '\\') all[i] = strtoul((char[]){raw.at[1], raw.at[2], 0}, 0, 16), raw = skip(raw, 3);
+                else all[i] = (unsigned char)*raw.at, raw = skip(raw, 1);
+                if (i > 2 && all[i]) return 0;
+            }
+            bytes = all[0] | all[1] << 8 | all[2] << 16;
+        } else if (!same(length, S("[16 x i8] zeroinitializer"))) {
+            return 0;
+        }
+        if ((into[n++] = text_number(skip(address, 4), bytes)) < 0) return 0;
+    }
+    return n;
+}
+
+// A constant text that is added to another needs no length either: the shared function finds the zero behind it.
+static Str global_in(Str part) { return next_name(&part, '@'); }
+
+static bool share_push(int i) {
+    Call c;
+    Str raw;
+    if (!has(lines[i], S("call ")) || !(has(lines[i], S(" @typ0_str_push(")) || has(lines[i], S("blood$std.Show_for_str_"))) || !call_of(lines[i], &c)) return false;
+    Str args = c.args, to = next_part(&args), from = next_part(&args), length = next_part(&args);
+    if (length.len) { // the text to add to, the address and the length
+        if (!same(c.callee, S("@typ0_str_push")) || !starts(length, S("i64 ")) || !isdigit((unsigned char)length.at[4])) return false;
+    } else {          // a header, and the text to add to
+        if (!starts(c.callee, S("@\"blood$std.Show_for_str_"))) return false;
+        Str swap = to;
+        to = from, from = swap;
+        int *line = look(&raws, global_in(from), false);
+        if (!line || !starts(lines[*line], S("@typ0.text."))) return false;
+        Str parts = lines[*line];
+        parts = skip(parts, find(parts, S("} { ")) + 4 - parts.at);
+        from = next_part(&parts), length = next_part(&parts);
+    }
+    Str name = global_in(from);
+    int *line = look(&raws, name, false);
+    if (!line || !text_of(lines[*line], &raw) || !raw.len || (u64)plain_length(raw) != number(skip(length, 4))) return false;
+    int text = text_number(name, number(skip(length, 4)));
+    if (text < 0) return false;
+    lines[i] = text_from(print("  call fastcc void @typ0_push_text(%.*s, ptr %.*s)", (int)to.len, to.at, (int)name.len, name.at));
+    return true;
+}
+
+static void put_place(const char *of, int at) { fprintf(out, "getelementptr (i8, ptr @typ0.%s, i64 %d)", of, at); }
+
+static void make_headers(void) {
+    enum { MOST = 1000 };
+    Map place = {0};  // of the constants that become headers
+    int found[MOST], *one = 0, ones = 0, one_cap = 0;
+    bool *gone = room(line_count, 1), mac = false;
+    for (int i = 0; i < line_count; i++) {
+        mac |= starts(lines[i], S("target triple = \"arm64-apple"));
+        if (starts(lines[i], S("@"))) *look(&raws, name_at(lines[i]), true) = i;
+    }
+    int pushes = 0;
+    Str push_kind = {"", 0};  // how typ0_str_push is called
+    for (int i = 0; i < line_count; i++) {
+        Head h;
+        if (starts(lines[i], S("define ")) && head_of(lines[i], &h) && same(h.name, S("@typ0_str_push"))) push_kind = has(h.before, S(" fastcc ")) ? S("fastcc ") : push_kind;
+        pushes += share_push(i);
+    }
+    // Headers that only stood for such a text are gone.
+    int *uses = room(line_count, sizeof(int));
+    for (int i = 0; i < line_count; i++) {
+        Str rest = lines[i];
+        if (starts(rest, S("@typ0.text."))) continue;
+        for (Str n; (n = next_name(&rest, '@')).len;) if (starts(n, S("@typ0.text."))) uses[*look(&raws, n, false)]++;
+    }
+    for (int i = 0; i < line_count; i++) {
+        if (!starts(lines[i], S("@"))) continue;
+        if (starts(lines[i], S("@typ0.text.")) && !uses[i]) {
+            gone[i] = true;
+            continue;
+        }
+        int n = read_headers(lines[i], found, MOST), at = header_count;
+        if (!n) continue;
+        // one header serves all that want this text alone
+        while (n == 1 && ones <= found[0]) PUSH(one, ones, one_cap, -1);
+        if (n == 1 && one[found[0]] >= 0) at = one[found[0]];
+        else for (int k = 0; k < n; k++) PUSH(headers, header_count, header_cap, found[k]);
+        if (n == 1) one[found[0]] = at;
+        *look(&place, name_at(lines[i]), true) = at;
+        gone[i] = true;
+    }
+    if (!header_count) die("no constant texts", (Str){"", 0});
+    // The texts lie in the order of their headers, so one that has several headers is there several times.
+    words_size = 0;
+    for (int i = 0; i < text_count; i++) texts[i].at = -1;
+    for (int k = 0; k < header_count; k++) {
+        if (texts[headers[k]].at < 0) texts[headers[k]].at = words_size;
+        words_size += plain_length(texts[headers[k]].raw) + 1;
+    }
+    for (int i = 0; i < text_count; i++) if (texts[i].at < 0) texts[i].at = words_size, words_size += plain_length(texts[i].raw) + 1;
+    for (int i = 0; i < line_count; i++) {
+        Str raw;
+        if (gone[i]) continue;
+        if (text_of(lines[i], &raw) && has(lines[i], S(" private ")) && look(&by_raw, raw.len ? raw : S("\\"), false)) continue;
+        for (Str rest = lines[i], from = rest, n;; from = rest) {
+            n = next_name(&rest, '@');
+            if (!n.len) { put(from); break; }
+            int *header = look(&place, n, false), *line = header ? 0 : look(&raws, n, false), *known = 0;
+            if (line && text_of(lines[*line], &raw) && has(lines[*line], S(" private "))) known = look(&by_raw, raw.len ? raw : S("\\"), false);
+            put((Str){from.at, (size_t)(n.at - from.at)});
+            if (header) put_place("texts", *header * 24);
+            else if (known) put_place("words", texts[*known].at);
+            else put(n);
+        }
+        fputc('\n', out);
+        if (starts(lines[i], S("define ")) && has(lines[i], S(" @main("))) {
+            if (!starts(lines[++i], S("entry:"))) die("main does not start as expected", lines[i]);
+            fprintf(out, "entry:\n  call fastcc void @typ0_make_texts()\n");
+        }
+    }
+    fprintf(out, "@typ0.texts = internal global [%d x { ptr, i64, i64 }] zeroinitializer, align 8\n@typ0.words = internal constant [%d x i8] c\"", header_count, words_size);
+    int at = 0;
+    for (int k = 0; k < header_count + text_count; k++) {
+        Text *t = &texts[k < header_count ? headers[k] : k - header_count];
+        if (k >= header_count && t->at != at) continue;  // it has a header
+        put(t->raw);
+        put(S("\\00"));
+        at += plain_length(t->raw) + 1;
+    }
+    if (at != words_size) die("the texts are not where they should be", (Str){"", 0});
+    // On macOS a section of its own keeps the linker from taking the texts apart.
+    fprintf(out, "\"%s, align 1\n", mac ? ", section \"__TEXT,__texts\"" : "");
+    fprintf(out,
+        "define internal fastcc void @typ0_make_texts() minsize optsize noinline nounwind {\n"
+        "entry:\n  br label %%next\n"
+        "next:\n"
+        "  %%to = phi ptr [ @typ0.texts, %%entry ], [ %%after, %%next ]\n"
+        "  %%from = phi ptr [ @typ0.words, %%entry ], [ %%then, %%next ]\n"
+        "  %%size = call i64 @strlen(ptr %%from)\n"
+        "  store ptr %%from, ptr %%to, align 8\n"
+        "  %%length = getelementptr i8, ptr %%to, i64 8\n"
+        "  store i64 %%size, ptr %%length, align 8\n"
+        "  %%zero = getelementptr i8, ptr %%from, i64 %%size\n"
+        "  %%then = getelementptr i8, ptr %%zero, i64 1\n"
+        "  %%after = getelementptr i8, ptr %%to, i64 24\n"
+        "  %%end = icmp eq ptr %%after, getelementptr (i8, ptr @typ0.texts, i64 %d)\n"
+        "  br i1 %%end, label %%done, label %%next\n"
+        "done:\n  ret void\n}\n"
+        "define internal fastcc void @typ0_push_text(ptr nonnull %%to, ptr %%text) minsize optsize noinline nounwind {\n"
+        "  %%size = call i64 @strlen(ptr %%text)\n"
+        "  call %.*svoid @typ0_str_push(ptr %%to, ptr %%text, i64 %%size)\n"
+        "  ret void\n}\n", header_count * 24, (int)push_kind.len, push_kind.at);
+    fprintf(stderr, "shrink2: %d headers and %d pushes of %d texts, %d bytes\n", header_count, pushes, text_count, words_size);
+}
+
 // ---- calls: who saves the registers
 
 // A register saved at the start of a function takes one or two bytes, once; a value that a caller moves out of the way takes more, at each call.
@@ -1253,12 +1474,13 @@ static void keep_registers(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 4) die("usage: shrink2 std|slots|calls IN.ll OUT.ll", (Str){"", 0});
+    if (argc != 4) die("usage: shrink2 std|slots|texts|calls IN.ll OUT.ll", (Str){"", 0});
     read_all(argv[2]);
     out = fopen(argv[3], "wb");
     if (!out) die("cannot write", text_from(argv[3]));
     if (!strcmp(argv[1], "std")) graft_std();
     else if (!strcmp(argv[1], "slots")) share_slots();
+    else if (!strcmp(argv[1], "texts")) make_headers();
     else keep_registers();
     return fclose(out) != 0;
 }

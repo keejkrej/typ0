@@ -28,8 +28,6 @@ else
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
         link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
         order=-Wl,-order_file,
-        # Two words for a text instead of its address are more code. On Linux they save the relocation of a constant text, which is as much.
-        passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
@@ -39,7 +37,15 @@ else
         # ARM64 addresses in one instruction and a nop pack worse than all of them in two.
         [ "$(uname -m)" = x86_64 ] || link+=(-Wl,--no-relax)
     fi
-    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
+    optimizer=(-inline-threshold=0)
+    # Two words for a text instead of its address are more code.
+    passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
+    if [ "$(uname -m)" = x86_64 ]; then
+        plain+=(-x86-cmov-converter=false -disable-x86-lea-opt -disable-block-placement -disable-constant-hoisting -terminal-rule=false -tail-merge-size=2)
+        optimizer=(-inline-threshold=5 -bonus-inst-threshold=0)
+    else
+        plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6)
+    fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
     for flag in "${plain[@]}"; do codegen+=(-mllvm "$flag"); done
     work="$(mktemp -d)"
@@ -47,20 +53,21 @@ else
 
     # The C files go through the optimizer together with Blood's code, all but the assembly of bind.c.
     "$cc" -std=c11 -O2 -D_GNU_SOURCE tools/shrink2.c -o "$work/shrink2"
-    for file in term net oauth proc fence mcp search fleet files std; do
+    for file in term net wire oauth proc fence mcp search fleet files std; do
         "$llvm/clang" "${target[@]}" -std=c23 -Oz -Icsrc -fno-stack-protector -fno-asynchronous-unwind-tables \
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
     blood build --emit ir -o "$work/ir" >/dev/null
-    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,oauth,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
+    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,wire,oauth,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
-    "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion -inline-threshold=0 \
+    "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion "${optimizer[@]}" \
         -passes="$passes" "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
-    "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
+    "$work/shrink2" slots "$work/named.ll" "$work/slots.ll"
+    "$work/shrink2" texts "$work/slots.ll" "$work/small.ll"
     if [ "$(uname -m)" = x86_64 ]; then
         # Only 6 registers survive a call there. ARM64 has 10, and would get slower for a few hundred bytes.
         "$work/shrink2" calls "$work/small.ll" "$work/calls.ll"

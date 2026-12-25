@@ -70,9 +70,8 @@ static void unfilter(uint32_t pc, uint32_t end) {
 
 /* Unpacks a section of the model, which code needs. */
 static void load_section(uint32_t i) {
-    const uint8_t *src = (const uint8_t *)&pack + pack.sections[i];
-    uint32_t end = i + 1 < SECTIONS ? pack.sections[i + 1] : pack.blocks[0].src;
-    if (!unpack_section(&model, src, end - pack.sections[i])) __builtin_trap();
+    const struct packed *s = &pack.sections[i];
+    if (!unpack_section(&model, (const uint8_t *)&pack + s->src, s->size)) __builtin_trap();
     atomic_fetch_add(&unpacked_sections, 1);
 }
 
@@ -85,7 +84,7 @@ static void unpack(uint32_t i) {
     uint32_t end = b->at + b->raw;
     if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_WRITE);
     while (i >= SHARED && atomic_load(&unpacked_sections) < SECTIONS) __asm__ volatile("yield");
-    if (!unpack_block((const uint8_t *)&pack + b->src, b[1].src - b->src, p, b->raw)) __builtin_trap();
+    if (!unpack_block((const uint8_t *)&pack + b->packed.src, b->packed.size, p, b->raw)) __builtin_trap();
     if (i >= SHARED) {
         unfilter(b->at, end);
         for (uint32_t at = b->at; at < end; at += 64) __asm__ volatile("dc cvau, %0" :: "r"(image + at));
@@ -146,7 +145,7 @@ static void finish(void) {
     load_all();
     hold();
     drop(&model, &model + 1);
-    drop(&pack.blocks[pack.nblocks + 1], (const uint8_t *)&pack + pack.blocks[pack.nblocks].src);
+    drop((const uint8_t *)&pack + pack.rest, (const uint8_t *)&pack + pack.rest_end);
     let_go();
 }
 

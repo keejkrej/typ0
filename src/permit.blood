@@ -139,8 +139,8 @@ priv fn names_secret(cmd: str) -> bool {
 
 priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let nb: [u8] = call.name
-    // A script's steps are checked one by one, and loading an installed skill only reads.
-    if b_eq(nb, b"skill") || b_eq(nb, b"script") {
+    // Loading an installed skill only reads.
+    if b_eq(nb, b"skill") {
         return .Run
     }
     // Every call of a subagent is checked, but in ask mode nobody would see the question.

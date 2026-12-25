@@ -1,59 +1,131 @@
-/// Reads a key as people paste it, and asks the gateway about it before it is saved.
+/// Connects a provider: reads the key and the address as people paste them, and asks the server about them before they are saved.
 namespace app.login
 
 const LONGEST_MS: u64 = 10000
-pub const ASKING: str = "Asking the gateway"
+/// The door for the browser does not stay open behind a user who has gone.
+const SIGN_IN_MS: u64 = 900_000
 /// The page is the one that makes keys, for whatever team is signed in.
-pub const WHERE: str = "Vercel AI Gateway. Create one at\nhttps://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
+priv const WHERE: str = "vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
+/// Stands for the server that has no name yet.
+pub const NEW: str = "+"
+pub const NOBODY: str = "No provider has that name; the key was not used."
+priv const ADDRESS: str = "Start with its address, https://… or http://… for a local one, and then a name of its own: https://llm.example.com/v1 work"
 
-/// `fresh` is a key that is saved when it works; /credits asks about the one in use.
-pub struct Check { pub key: str = "", pub fresh: bool = false, handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
+/// Whose key it is: `name` is "" for the gateway, and `base` the address of a server that is not in the config file yet.
+pub struct Account { pub name: str = "", pub base: str = "", pub key: str = "" }
+
+/// `fresh` is an account that is saved when it works; /credits asks about the key in use.
+pub struct Check {
+    pub account: Account = Account {}
+    pub fresh: bool = false
+    net: app.net.Call = app.net.none()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    route: app.providers.Route = app.providers.Route {}
+    sign: app.chatgpt.SignIn = app.chatgpt.SignIn {}
+    /// 0 when nobody is asked.
+    pub since: u64 = 0
+}
 
 /// `text` is what there is to say, "" for nothing. A key that is not `good` may still be one to `keep`.
-pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "" }
+pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "", pub models: Vec<app.types.Model> = [] }
 
-/// Saves the key unless it was refused; `text` then says all of it.
-pub fn Verdict.save(mut v: Verdict, name: str, key: str) needs { std.sys.Fs, std.sys.Env } {
-    v.keep = v.keep && app.config.save_key(name, key)
-    v.text = "API key ${if v.keep { "saved" } else { "not saved" }}${if v.text.is_empty() { "" } else if v.good { " · " } else { ". " }}${v.text}"
+/// Saves the account unless it was refused; `text` then says all of it.
+pub fn Verdict.save(mut v: Verdict, a: Account) needs { std.sys.Fs, std.sys.Env } {
+    let what = if a.key.is_empty() { app.providers.title(a.name) } else { "API key" }
+    if !a.base.is_empty() { v.keep = v.keep && app.config.save_server(a.name, a.base, a.key) }
+    else if !a.key.is_empty() { v.keep = v.keep && app.config.save_key(a.name, a.key) }
+    v.text = "$what ${if a.key.is_empty() && a.base.is_empty() { if v.good { "connected" } else { "not connected" } } else if v.keep { "saved" } else { "not saved" }}${if v.text.is_empty() { "" } else if v.good { " · " } else { ". " }}${v.text}"
     v.good = v.good && v.keep
-    if v.keep && name.is_empty() && app.config.load().key != key {
+    if v.keep && a.name.is_empty() && !a.key.is_empty() && app.config.load().key != a.key {
         v.good = false
         v.text.push("\nAI_GATEWAY_API_KEY in the environment comes first at the next start.")
     }
 }
 
-pub const NOBODY: str = "No provider has that name; the key was not used."
+/// The rows of the list.
+pub fn items(c: app.config.Config) -> Vec<app.menu.Item> needs { std.sys.Fs, std.sys.Env } {
+    let on = "connected"
+    let out: Vec<app.menu.Item> = [app.menu.Item { name: app.providers.title(""), about: "the models of all vendors with one key", tail: if c.key.is_empty() { "" } else { on } }]
+    let plan = app.providers.title(app.chatgpt.NAME)
+    out.push(app.menu.Item { name: "$plan subscription", about: "sign in with your browser", tail: if app.chatgpt.server().problem.is_empty() { on } else { "" }, value: app.chatgpt.NAME })
+    for name in move app.providers.choices(c) {
+        let r = app.providers.server(c, name)
+        let local = app.providers.is_local(name)
+        out.push(app.menu.Item {
+            name: app.providers.title(name)
+            about: if local { "on this computer" } else if !app.providers.is_known(name) { r.base } else if name == "anthropic" { "with its API key, but no prompt cache" } else { "with its API key" }
+            tail: if local || !r.problem.is_empty() { "" } else if app.providers.name_of(c, "$name/").is_empty() { "key in the environment" } else { on }
+            value: name
+        })
+    }
+    out.push(app.menu.Item { name: "Another OpenAI-compatible server", about: "its address, and a key if it needs one", value: NEW })
+    out
+}
 
-/// "KEY" for `name`, which is "" for the gateway, or "NAME KEY": the name and the key alone, also out of
-/// `export AI_GATEWAY_API_KEY="KEY"`, where the variable may name a provider. None when the key belongs to somebody else.
-pub fn read(cfg: app.config.Config, name: str, text: str) -> Option<(str, str)> {
-    let name = name.clone()
+/// What the question says.
+pub fn question(a: Account) -> str {
+    if a.name == NEW { return "The address of the server, and a name for it if you like. For example:\nhttps://llm.example.com/v1 work" }
+    if a.name == app.chatgpt.NAME { return "Use the plan of your ChatGPT account. enter opens the browser" }
+    let page = if a.name.is_empty() { WHERE.clone() } else { app.providers.page(a.name) }
+    "Paste your API key for ${app.providers.title(a.name)}${if page.is_empty() { "" } else { ". Create one at\nhttps://$page" }}"
+}
+
+pub fn asking(name: str) -> str { "Asking ${if name.is_empty() { "the gateway" } else { app.providers.title(name) }}" }
+
+/// What the user wrote for the account `asked`, "" for the gateway: "KEY", "NAME KEY", "ADDRESS NAME KEY", also out of
+/// `export AI_GATEWAY_API_KEY="KEY"`, where the variable may name a provider. An error when the key belongs to somebody else.
+pub fn read(cfg: app.config.Config, asked: Account, text: str) -> Result<Account, str> {
+    let a = Account { name: asked.name.clone(), base: asked.base.clone() }
     let text = text.trim()
     let word = first_word(text)
-    if name.is_empty() && word == "ai-gateway" {
+    let named = app.providers.is_name(cfg, word)
+    if named || word == "vercel" || (a.name.is_empty() && word == "ai-gateway") {
+        a = Account { name: if named { word.clone() } else { "" } }
         text = text[word.len()..].trim()
         word = first_word(text)
-    } else if app.providers.is_name(cfg, word) {
-        name = word
-        text = text[name.len()..].trim()
-        word = first_word(text)
     }
-    // "anthropic KEY". A key that a line break has cut in two is longer, or has a "_".
-    if word.len() < text.len() && word.len() < 20 && !word.contains("_") && word != "export" { return .None }
-    let key = visible(text)
-    let at = key.find("=") ?? key.len()
-    // One that ends the text belongs to the key.
-    if at + 3 <= key.len() {
-        let variable: str = key[0..at].clone()
-        key = key[at + 1..].clone()
-        if name.is_empty() && variable.ends_with("_API_KEY") && !variable.ends_with("GATEWAY_API_KEY") {
-            name = app.providers.of_variable(variable)
-            if name.is_empty() { return .None }
+    if is_address(word) {
+        a.base = word.clone()
+        if !named { a.name = "" }
+        text = text[word.len()..].trim()
+        word = first_word(text)
+        if word.len() < 20 && app.providers.is_free(word) {
+            a.name = word.clone()
+            text = text[word.len()..].trim()
+            word = first_word(text)
         }
     }
-    .Some((name, key))
+    if !a.base.is_empty() {
+        a.base = app.providers.address(a.base) ?? return .Err(ADDRESS)
+        let known = app.providers.at_address(a.base)
+        if !known.is_empty() { a = Account { name: known } } else {
+            if a.name.is_empty() || a.name == NEW { a.name = app.providers.name_for(a.base) }
+            if !app.providers.is_free(a.name) { return .Err(ADDRESS) }
+        }
+    }
+    // "anthropic KEY". A key that a line break has cut in two is longer, or has a "_".
+    if word.len() < text.len() && word.len() < 20 && !word.contains("_") && word != "export" { return .Err(NOBODY) }
+    let key = visible(text)
+    let at = key.find("=") ?? key.len()
+    let variable = ""
+    // One that ends the text belongs to the key.
+    if at + 3 <= key.len() {
+        variable = key[0..at].clone()
+        key = key[at + 1..].clone()
+    }
+    // A server of the user may take any key, the others only their own.
+    if a.name.is_empty() || app.providers.is_known(a.name) || a.name == NEW {
+        if !key.is_empty() && app.providers.owner(variable, key) is .Some(name) { a = Account { name: name } }
+        else if a.name.is_empty() && variable.ends_with("_API_KEY") { return .Err(NOBODY) }
+    }
+    if a.name == NEW { return .Err(ADDRESS) }
+    if a.base.is_empty() && !a.name.is_empty() && !app.providers.is_name(cfg, a.name) { return .Err(NOBODY) }
+    // An account has tokens of its own.
+    if a.name != app.chatgpt.NAME { a.key = key }
+    .Ok(a)
 }
+
+pub fn is_address(text: str) -> bool { text.starts_with("https://") || text.starts_with("http://") }
 
 priv fn first_word(text: str) -> str {
     let end: u64 = 0
@@ -62,13 +134,22 @@ priv fn first_word(text: str) -> str {
 }
 
 /// A line for /login, which is no prompt and never kept.
-pub fn is_line(text: str) -> bool { text.trim_view().starts_with("/login") }
+pub fn is_line(text: str) -> bool {
+    let line = text.trim_view()
+    line.starts_with("/login") || line.starts_with("/connect") || is_key(text)
+}
 
-/// Whether `text` may hold a key: one word does, a sentence of short ones or a command does not.
+/// One word that begins like the keys of a provider: whoever sends that as a prompt meant /login.
+pub fn is_key(text: str) -> bool {
+    let word = text.trim()
+    word.len() >= 20 && first_word(word) == word && app.providers.owner("", word) is .Some(_)
+}
+
+/// Whether `text` may hold a key: one word does, an address, a sentence of short ones or a command does not.
 pub fn is_secret(text: str) -> bool {
     let words = text.trim().split(" ")
-    for word in words { if word.len() >= 20 || word.contains("=") { return true } }
-    words.len() == 1 && !text.starts_with("/")
+    for word in words { if (word.len() >= 20 || word.contains("=")) && !is_address(word) { return true } }
+    words.len() == 1 && !text.starts_with("/") && !is_address(text)
 }
 
 /// `text` without what no key has: spaces, line breaks, quotes, and what pages add that nobody sees.
@@ -81,31 +162,69 @@ pub fn visible(text: str) -> str {
     out.into_str() ?? ""
 }
 
-pub fn start(base: str, key: str) -> Check needs { app.sys.C } {
-    Check { key: key.clone(), handle: app.sys.C.net_open("$base/credits", app.request.headers(key), ""), since: app.sys.C.now_ms() }
+pub fn start(cfg: app.config.Config, account: Account) -> Check needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if account.name == app.chatgpt.NAME { return Check { account: account.clone(), sign: app.chatgpt.sign_in(), since: app.sys.C.now_ms() } }
+    let r = if account.name.is_empty() { app.providers.Route { base: cfg.base.clone(), key: cfg.key.clone() } } else { app.providers.server(cfg, account.name) }
+    if !account.base.is_empty() { r = app.providers.Route { name: account.name.clone(), base: account.base.clone() } }
+    if !account.key.is_empty() { r.key = app.providers.secret(account.key) }
+    // OpenRouter shows its models to everybody.
+    let url = if r.name.is_empty() { "${r.base}/credits" } else if r.name == "openrouter" { "${r.base}/key" } else { app.catalog.list_url(r) }
+    Check { account: account.clone(), net: app.net.open(url, "${app.request.headers(r.key)}${r.headers}", std.bytes.Bytes.new()), route: r, since: app.sys.C.now_ms() }
+}
+
+/// Ends the sign-in of an account.
+pub fn leave() -> Check needs { app.sys.C, std.sys.Fs, std.sys.Env } { Check { sign: app.chatgpt.sign_out(), since: app.sys.C.now_ms() } }
+
+/// Where to sign in, "" when that is done or not needed.
+pub fn Check.where_to(c: Check) -> str { c.sign.how.clone() }
+
+/// The first part of an account: the browser, or the end at OpenAI. Then it is asked for its models like any other server.
+@inline(never)
+priv fn Check.poll_sign(mut c: Check) -> Option<Verdict> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let late = !c.where_to().is_empty() && app.sys.C.now_ms() >= c.since + SIGN_IN_MS
+    let why = c.sign.poll() ?? if late { "Nobody said yes in the browser" } else { return .None }
+    let leaving = c.sign.leaving
+    c.sign.stop()
+    if leaving || !why.is_empty() {
+        c.stop()
+        return .Some(Verdict { keep: false, good: why.is_empty(), text: if why.is_empty() { "Signed out of ChatGPT. The next sign-in is for the same account, unless you repeat /logout chatgpt." } else { why } })
+    }
+    c.route = app.chatgpt.server()
+    c.net = c.route.open("${c.route.base}/models", app.request.headers(c.route.key), std.bytes.Bytes.new())
+    c.since = app.sys.C.now_ms()
+    .None
 }
 
 /// None while the answer is on its way. Only a clear no throws the key away.
-pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
+pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if c.sign.is_on() { return c.poll_sign() }
     let late = app.sys.C.now_ms() >= c.since + LONGEST_MS
     let buf: [u8; 4096] = [0; 4096]
     while !late {
-        let n = app.sys.C.net_read(c.handle, mut buf)
+        let n = c.net.read(mut buf)
         if n == 0 { return .None }
         if n < 0 { break }
-        if c.body.len() < 65536 { c.body.push_bytes(buf[0..n.to_u64()]) }
+        if c.body.len() < 1_048_576 { c.body.push_bytes(buf[0..n.to_u64()]) }
     }
-    let status = if late { -1 } else { app.sys.C.net_status(c.handle) }
-    let n = if late { 0 } else { app.sys.C.net_error(c.handle, mut buf).to_u64() }
-    let why = if n > 0 { std.text.from_utf8_lossy(buf[0..n]) } else { "it took longer than 10 seconds" }
-    let key = std.mem.take(mut c.key)
+    let status = if late { -1 } else { c.net.status() }
+    let why = if late { "it took longer than 10 seconds" } else { c.net.error() }
     c.stop()
-    if status < 0 { return .Some(Verdict { good: false, text: "No answer from the gateway: $why" }) }
+    let r = c.route
+    let who = if r.name.is_empty() { app.providers.GATEWAY.clone() } else { app.providers.title(r.name) }
+    if status < 0 {
+        let hint = if app.providers.is_local(r.name) { ". Is it running at ${r.base}?" } else { "" }
+        return .Some(Verdict { good: false, text: "No answer from ${if r.name.is_empty() { "the gateway" } else { who }}: $why$hint" })
+    }
     if status != 200 && status != 404 {
         // What the gateway says about a wrong key is meant for programs.
         if status == 401 { c.body.clear() }
-        let said = app.stream.error_text("The gateway", status, c.body.view_of())
-        return .Some(Verdict { keep: status != 401 && status != 403, good: false, text: said.replace(key, "[key]") })
+        let said = app.stream.error_text(who, status, c.body.view_of())
+        return .Some(Verdict { keep: status != 403 && !said.contains(app.stream.BAD_KEY), good: false, text: r.redact(said) })
+    }
+    if !r.name.is_empty() {
+        let models = app.models.parse(c.body.view_of(), r.name)
+        let text = if r.name == app.chatgpt.NAME { "requests now use the plan of ${app.chatgpt.load().get("email")}. Its limits: ${app.chatgpt.USAGE}" } else if !models.is_empty() { app.search.counted(models.len(), "model", "models") } else if r.name == "openrouter" { "" } else { "It has no list of models: /model ${r.name}/NAME chooses one" }
+        return .Some(Verdict { text: text, models: models })
     }
     let left = app.credits.text(c.body.view_of())
     if left.starts_with("$$0.00") {
@@ -116,10 +235,10 @@ pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
     .Some(Verdict { text: left })
 }
 
-pub fn Check.busy(c: Check) -> bool { !c.key.is_empty() }
+pub fn Check.busy(c: Check) -> bool { c.since > 0 }
 
 pub fn Check.stop(mut c: Check) needs { app.sys.C } {
-    if c.handle >= 0 { app.sys.C.net_close(c.handle) }
-    c.handle = -1
-    c.key = ""
+    if c.net.is_open() { c.net.close() }
+    if c.sign.is_on() { c.sign.stop() }
+    c.since = 0
 }

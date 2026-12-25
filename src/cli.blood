@@ -29,6 +29,9 @@ pub struct Args {
     /// The file that gets the message of `commit --hook`, or the branch that gets the pull request.
     pub into: str = ""
     pub draft: bool = false
+    /// Of `login`: the address of a server of the user, and its name.
+    pub url: str = ""
+    pub name: str = ""
     /// Sign in and leave.
     pub once: bool = false
     /// Of `each` and `race`: agents at once or tries (0 is the usual number), time for one, and a copy of the project for each.
@@ -52,7 +55,10 @@ priv const HELP: str = r#"usage:
   pr [context]            push this branch and create its pull request after a yes
   login codex             sign in with ChatGPT
   login claude-agent      sign in with the Claude Agent SDK
-  login [key]             save the gateway API key
+  login [provider] [key]  connect Vercel, OpenAI, Anthropic, Ollama and others; alone it shows the list;
+                          -m makes a model the default
+  login --url <address> --name <name> [key]
+                          connect another OpenAI-compatible server
   models                  list available models
   sessions                list saved sessions
   upgrade                 replace this program with the newest release
@@ -97,16 +103,16 @@ NO_COLOR turns colors off.
 
 pub fn help_text() -> str { HELP.replace("usage:", "usage: ${app.NAME} ...") }
 
-priv const NAMES: [str; 38] = [
+priv const NAMES: [str; 40] = [
     "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "-y", "--yes", "--json-stream", "--no-save", "--json", "--isolated", "--smallest", "--draft",
-    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "-i", "--image", "--hook", "--base",
+    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "-i", "--image", "--hook", "--base", "--url", "--name",
     "--schema", "--max-steps", "--max-cost", "--max-time", "--check", "--retries", "-j", "--jobs", "-n", "--timeout", "--",
 ]
 /// From here on an option takes a value; for --resume it may be missing.
 priv const RESUME: u64 = 16
 priv const VALUES: u64 = 18
-/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, 'p' pr, ' ' the others too.
-priv const KNOWN_BY: str = "          kkbffp          pkkbbffffff "
+/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, 'p' pr, 'l' login, ' ' the others too.
+priv const KNOWN_BY: str = "          kkbffp          pllkkbbffffff "
 
 priv const COMMANDS: [str; 13] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "upgrade", "doctor", "help", "version"]
 
@@ -164,6 +170,7 @@ pub fn parse(argv: Vec<str>) -> Args {
     if by == 'k' && !(a.action is .Ask) { return bad("$only only works with ask") }
     if by == 'f' && !(a.action is .Fleet) { return bad("$only only works with each and race") }
     if by == 'p' && !(a.action is .Pr) { return bad("$only only works with pr") }
+    if by == 'l' && !(a.action is .Login) { return bad("$only only works with login") }
     if by == 'b' && !(a.action is .Ask) && !(a.action is .Fleet) && !(a.action is .Doctor && a.json) { return bad("$only only works with ask, each and race") }
     if a.action is .Fleet && (a.pick || !a.resume.is_empty() || !a.images.is_empty()) { return bad("$command knows neither --resume nor --image; -c goes on with a run") }
     if a.action is .Ask {
@@ -202,6 +209,8 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     else if name == "-i" || name == "--image" { a.images.push(value.clone()) }
     else if name == "--hook" || name == "--base" { a.into = value.clone() }
     else if name == "--draft" { a.draft = true }
+    else if name == "--url" { a.url = value.clone() }
+    else if name == "--name" { a.name = value.clone() }
     else if name == "-r" || name == "--resume" {
         if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }
     } else if name == "-e" || name == "--effort" {

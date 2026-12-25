@@ -32,7 +32,9 @@ typ0       # start
 typ0 -c    # or pick up where you left off
 ```
 
-Start typing or use `/model` to choose a model. The [Vercel AI Gateway](https://vercel.com/ai-gateway) catalog appears after `/login` or when a gateway key is set in the environment. With a saved Codex login and no configured model or gateway key, typ0 starts on `codex/default`. Local servers appear when configured or selected explicitly. They need no key by default, for example `typ0 -m ollama/qwen3-coder`. Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
+The first start shows whose models you can use: the [Vercel AI Gateway](https://vercel.com/ai-gateway), OpenAI, Anthropic, Google, xAI, DeepSeek, Mistral, OpenRouter, Groq, Ollama or LM Studio on your own machine, or any other server that speaks OpenAI's API. `/connect` brings that list back, and one line does the same: `typ0 login openai KEY`, or `typ0 login --url https://llm.example.com/v1 --name work KEY`. With a ChatGPT subscription you need no key: `typ0 login chatgpt` signs you in with your browser, and requests count against your plan.
+
+Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
 
 From the shell:
 
@@ -94,18 +96,19 @@ typ0 is young. Use it in a project under version control, and look over what it 
   <a href=".github/assets/typ0.mp4"><img src=".github/assets/typ0.gif" alt="typ0 0.0.2 next to fx in the benchmarks, then rewriting a small app" width="100%"></a>
 </p>
 
-The video shows typ0 0.0.2. These are the medians of 0.1.0 against [fx](https://github.com/vercel-labs/fx) 0.0.21, on an Apple M3 Pro ([full results](https://typ0.sh/bench.txt)):
+The video shows typ0 0.0.2. These are the medians of 0.2.0 against [fx](https://github.com/vercel-labs/fx) 0.0.21, on an Apple M3 Pro ([full results](https://typ0.sh/bench.txt)):
 
-| | typ0 0.1.0 | fx |
+| | typ0 0.2.0 | fx |
 | --- | ---: | ---: |
-| File on disk | **296 KB** | 7.9 MB |
-| First frame | **3.6 ms** | 5.7 ms |
-| Each streamed word on screen | **0.6 ms** | 15.4 ms |
-| Memory at rest | **2.0 MB** | 9.1 MB |
+| File on disk | **299 KB** | 7.9 MB |
+| First frame | **4.8 ms** | 7.8 ms |
+| Each streamed word on screen | **0.9 ms** | 14.5 ms |
+| Memory at rest | **2.0 MB** | 9.6 MB |
+| Memory at the peak of a long session | **3.1 MB** | 15.1 MB |
 
-macOS gave both its fast cores in this run. On the slow ones, the first frame of both takes three to four times as long.
+The Mac was in everyday use during this run, which slows both. The long session talks to a local server without encryption; with it, typ0 needs about 1 MB more. On Linux typ0 needs more there, as it still uses the system's libcurl.
 
-How: one loop that waits, handles and draws only what changed. A network library that loads at your first key press. And a compression of its own, so that most code stays packed until it runs.
+How: one loop that waits, handles and draws only what changed. A network client of our own on macOS, and on Linux a library that loads at your first key press. And a compression of its own, so that most code stays packed until it runs.
 
 ## Build it
 

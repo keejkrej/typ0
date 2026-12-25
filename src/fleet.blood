@@ -11,6 +11,7 @@ priv const START_MS: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
 /// So much of the files that a patch changes is held until it is in.
 priv const PATCH_BYTES: u64 = 1 << 30
+priv const INPUT_MAX: u64 = 64 << 20
 
 /// With copies: Preparing makes one, Indexing notes what is in it, Collecting writes its patch, and Ready waits until the patch before is in.
 @derive(Copy, Eq) priv enum Stage { Free, Preparing, Indexing, Working, Checking, Collecting, Ready, Applying }
@@ -154,7 +155,13 @@ priv fn manage(mut f: Fleet, mut team: Vec<Worker>, args: app.cli.Args) -> u8 ne
             f.lines.push(n + 1)
         }
     } else {
-        let input = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) ?? std.bytes.Bytes.new()
+        let input = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in(mut input) ?? std.u64.MAX
+            if n == 0 { break }
+            // A part of the list is worse than none.
+            if n == std.u64.MAX || input.len() > INPUT_MAX { input.clear(); break }
+        }
         read_items(mut f, std.text.from_utf8_lossy(input.view_of()))
         open_journal(mut f)
     }
@@ -876,6 +883,8 @@ priv fn last_words(a: app.agent.Agent) -> view str from { a } {
 /// An agent was refused, or its connection broke. All wait for the same moment and then ask one after the other.
 @overflow(wrap)
 priv fn hold_back(mut f: Fleet, mut w: Worker) {
+    // The connection had died, which says nothing about the gateway.
+    if w.agent.retry_deadline == 0 { return }
     if w.refused {
         if w.agent.retry_deadline >= f.opens { return }
     } else {

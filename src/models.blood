@@ -11,19 +11,20 @@ pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
         let .Some(step) = step_opt else { break }
         let .Some(f) = step.0 else { break }
         pos = step.1
-        if app.json.key_is(body, f.key_start, f.key_end, "data") && f.val_start < f.val_end && body[f.val_start] == '[' {
+        let account = provider == app.chatgpt.NAME
+        if app.json.key_is(body, f.key_start, f.key_end, if account { "models" } else { "data" }) && f.val_start < f.val_end && body[f.val_start] == '[' {
             let items_opt = app.json.array_items(body, f.val_start, f.val_end)
             let .Some(items) = items_opt else { return out }
             for item in items {
                 if item.0 < item.1 && body[item.0] == '{' {
                     let raw: str = std.text.from_utf8_slice(body[item.0..item.1]) ?? return out
-                    if provider.is_empty() { parse_entry(raw, mut out) } else { parse_other(raw, provider, mut out) }
+                    if account { parse_account(raw, mut out) } else if provider.is_empty() { parse_entry(raw, mut out) } else { parse_other(raw, provider, mut out) }
                 }
             }
         }
     }
-    // The user's own servers say nothing about that, and keep their order.
-    if !provider.is_empty() { return out }
+    // The servers on this computer keep their order.
+    if app.providers.is_local(provider) { return out }
     [out[i].clone() for i in app.search.newest_first([m.released for m in out])]
 }
 
@@ -137,15 +138,25 @@ priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
     })
 }
 
-priv const NO_CHAT: [str; 8] = ["embed", "whisper", "tts", "image", "moderation", "transcribe", "realtime", "rerank"]
-priv const CONTEXT_KEYS: [str; 7] = ["loaded_context_length", "context_length", "context_window", "max_model_len", "max_context_length", "\"n_ctx\"", "\"n_ctx_train\""]
+/// What a ChatGPT account may use.
+priv fn parse_account(raw: str, mut out: Vec<app.types.Model>) {
+    let id = app.json.text_at(raw, "slug") ?? ""
+    if id.is_empty() || id != app.stream.plain(id) || app.json.text_at(raw, "visibility") != .Some("list") { return }
+    out.push(app.types.Model {
+        id: "${app.chatgpt.NAME}/$id", context: app.json.num_at(raw, "context_window") ?? 0, max_output: 0, price_in: 0, price_out: 0, reasoning: true,
+        vision: app.json.raw_at(raw, "input_modalities").contains("\"image\""), files: false,
+    })
+}
+
+priv const NO_CHAT: [str; 11] = ["embed", "whisper", "tts", "image", "moderation", "transcribe", "realtime", "rerank", "audio", "dall-e", "sora"]
+priv const CONTEXT_KEYS: [str; 8] = ["max_input_tokens", "loaded_context_length", "context_length", "context_window", "max_model_len", "max_context_length", "\"n_ctx\"", "\"n_ctx_train\""]
 
 /// Servers say little about their models, each in its own way.
 priv fn parse_other(raw: str, provider: str, mut out: Vec<app.types.Model>) {
     let .Some(id) = app.json.text_at(raw, "id") else { return }
     if id != app.stream.plain(id) { return }
     for word in NO_CHAT { if id.contains(word) { return } }
-    if raw.contains("\"supported_parameters\"") && !raw.contains("\"tools\"") { return }
+    if (raw.contains("\"supported_parameters\"") && !raw.contains("\"tools\"")) || app.json.raw_at(raw, "capabilities").contains("\"function_calling\":false") { return }
     let context: u64 = 0
     for key in CONTEXT_KEYS {
         if context == 0 {
@@ -153,9 +164,22 @@ priv fn parse_other(raw: str, provider: str, mut out: Vec<app.types.Model>) {
         }
     }
     // OpenRouter lists what goes in, LM Studio has its own type for it; the others say nothing.
-    let says = raw.contains("\"input_modalities\"") || raw.contains("\"type\":\"llm\"") || raw.contains("\"type\": \"llm\"")
+    let says = raw.contains("\"input_modalities\"") || raw.contains("\"vision\":false") || raw.contains("\"type\":\"llm\"") || raw.contains("\"type\": \"llm\"")
     let vision = !says || raw.contains("\"image\",") || raw.contains("\"image\"]")
-    out.push(app.types.Model { id: "$provider/$id", context: context, max_output: 0, price_in: 0, price_out: 0, reasoning: false, vision: vision, files: false })
+    // OpenRouter has dollars for a token, xAI cents for a hundred million.
+    let pricing = app.json.raw_at(raw, "pricing")
+    out.push(app.types.Model {
+        // Google's names are "models/gemini-…".
+        id: "$provider/${if id.starts_with("models/") { id[7..].clone() } else { id }}"
+        context: context
+        max_output: 0
+        price_in: price_after(pricing, "\"prompt\"").saturating_add((app.json.num_at(raw, "prompt_text_token_price") ?? 0).saturating_mul(100))
+        price_out: price_after(pricing, "\"completion\"").saturating_add((app.json.num_at(raw, "completion_text_token_price") ?? 0).saturating_mul(100))
+        released: app.json.num_at(raw, "created") ?? 0
+        reasoning: false
+        vision: vision
+        files: false
+    })
 }
 
 @overflow(wrap)

@@ -286,6 +286,10 @@ uint32_t sys_wait(int32_t timeout_ms) {
             wait_ms = now < deadline ? (int)(deadline - now) : 0;
         }
         if (child_ms >= 0 && (wait_ms < 0 || child_ms < wait_ms)) wait_ms = child_ms;
+#ifdef __APPLE__
+        int wire_ms = sys_wire_tick();
+        if (wire_ms >= 0 && (wait_ms < 0 || wire_ms < wait_ms)) wait_ms = wire_ms;
+#endif
         if (atomic_load_explicit(&g_pending, memory_order_relaxed)) wait_ms = 0;
 
         int net = children || g_out_full ? -2 : sys_net_poll(p, wait_ms);

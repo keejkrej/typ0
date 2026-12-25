@@ -10,8 +10,8 @@ A person can run the command in step 2.
 
 3. Check it with `~/.local/bin/typ0 --version`.
 4. If the installer said to add `~/.local/bin` to PATH, ask before you edit a shell profile.
-5. typ0 needs a Vercel AI Gateway key, except for models on the same machine (`typ0 -m ollama/NAME`). Do not ask for the key or type it yourself. Tell the person to run `typ0`, then `/login`, or to set
-   `AI_GATEWAY_API_KEY`.
+5. typ0 needs a model: a key of the Vercel AI Gateway, OpenAI, Anthropic, Google or another provider, a ChatGPT subscription, or a model on the same machine.
+   Do not ask for the key or type it yourself. Tell the person to run `typ0` and choose from the list, or `typ0 login chatgpt` for the subscription.
 
 To update, run `~/.local/bin/typ0 upgrade`, or step 2 again for a version before 0.1.0. To remove it, delete `~/.local/bin/typ0`. Settings are in `~/.typ0/`.
 

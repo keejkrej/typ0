@@ -10,6 +10,8 @@ priv const MODE: u64 = 420
 priv const CHANGED: i32 = -1
 priv const HOME: str = "/home/you"
 pub const PROJECT: str = "/home/you/paperboy"
+/// Its content policy lets the page reach nobody else, and no key may go to a host that is not its own.
+pub const ONLY: str = "This page can only talk to the Vercel AI Gateway. Install typ0 to connect other providers, your ChatGPT plan or local models."
 /// The project as it was first, for /diff: there is no git.
 priv const FIRST: str = "/home/you/.typ0/first"
 priv const DIFF_ROWS: u64 = 200

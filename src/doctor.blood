@@ -3,7 +3,7 @@ namespace app.doctor
 
 /// The rest of the 3 seconds is for the shell.
 priv const LONGEST_MS: u64 = 2300
-priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting missing problem client _ <<'.'\n"
+priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting missing problem client way _ <<'.'\n"
 /// Says what those mean, adds what a shell can see, and ends with 1 when something keeps typ0 from working.
 /// r STATE NAME TEXT FIX: "ok", "minor" for something that is missing, "fail". Backwards they sort in this order.
 priv const REPORT: str = r#"
@@ -38,21 +38,23 @@ s=fail from=config.json
 [ "$VERCEL_OIDC_TOKEN" ] && from=VERCEL_OIDC_TOKEN
 [ "$AI_GATEWAY_API_KEY" ] && from=AI_GATEWAY_API_KEY
 else account=; fi
+[ "$who" = chatgpt ] && from=chatgpt.json
 case "$models$error|$key$problem|$account|$left" in
 -1\|*) r fail server "$problem" 'correct it';;
 *'|false'[!\|]*) r fail key "${problem%%. *}" "${problem#*. }";;
-40[13]*|*'|40'[13]*) r fail key "$who refuses the one from $from" 'put a new one there; typ0 login does it for config.json';;
+40[013]*|*'|40'[13]*) r fail key "$who refuses the one from $from" 'put a new one there; typ0 login does it for config.json';;
 *'|$0.00 '*[1-9]*) r fail key 'no credits left' 'add some at https://vercel.com/ai-gateway';;
 *'|true'*) r ok key "from $from${left:+, accepted, $left}";;
 esac
 [ $models = 0 ] && error='too slow'
 case $models$error in
 -1);;
-200*|40[13]*) r ok server "$who answers in $ms ms";;
+200*|40[013]*) r ok server "$who answers in $ms ms";;
 [1-5]*) r $s server "$who answers with HTTP $models" 'try again later';;
 *libcurl*|*SSL*) r fail server "$error" 'install libcurl4 and ca-certificates';;
 *) r fail server "$who does not answer: $error" 'start it, or look at the network and https_proxy';;
 esac
+[ "$way" ] && r ok network "$way"
 case $models$known in
 200true) r ok model "$model";;
 200*) r $s model "$who does not list $model" 'choose another one with /model';;
@@ -94,7 +96,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     let r = app.providers.route(cfg, cfg.model)
     let asked = app.catalog.Catalog {}
     app.catalog.open(mut asked, app.providers.Route { headers: "User-Agent: ${app.NAME}\n" }, app.upgrade.latest(), false)
-    app.catalog.open(mut asked, r, "${r.base}/models", false)
+    app.catalog.open(mut asked, r, app.catalog.list_url(r), false)
     app.catalog.open(mut asked, r, "${r.base}/credits", false)
     // One hub for each server, so that none waits for another.
     let servers: Vec<app.mcp.Hub> = []
@@ -126,14 +128,11 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     let text = "${app.sandbox.path_line(cwd)}$NAMES${args.json}|"
     let list = std.text.from_utf8_lossy(asked.sources[1].body.view_of())
     fact(mut text, cfg.model)
-    text.push("${list.contains("\"${r.model}\"") || list.contains("\"${r.model}:latest\"")}|${cfg.broken}|${!r.key.is_empty()}|")
+    text.push("${list.contains("\"${r.model}\"") || list.contains("\"${r.model}:latest\"") || list.contains("\"models/${r.model}\"")}|${cfg.broken}|${!r.key.is_empty()}|")
     fact(mut text, r.who())
-    let handle = asked.sources[1].handle
-    text.push("$ms|${app.sys.C.net_status(handle)}|${app.sys.C.net_status(asked.sources[2].handle)}|")
+    text.push("$ms|${asked.sources[1].net.status()}|${asked.sources[2].net.status()}|")
     fact(mut text, app.credits.text(asked.sources[2].body.view_of()))
-    let buf: [u8; 256] = [0; 256]
-    let n = app.sys.C.net_error(handle, mut buf)
-    fact(mut text, std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+    fact(mut text, asked.sources[1].net.error())
     fact(mut text, app.json.text_at(std.text.from_utf8_lossy(asked.sources[0].body.view_of()), "tag_name") ?? "")
     fact(mut text, app.sandbox.describe(cfg, cwd))
     fact(mut text, if app.images.may_draw() { "" } else { "no " })
@@ -142,10 +141,11 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
         if h.phase != 0 || !h.res_ok { text.push(" ${app.picker.clean(h.servers[h.idx].name)}") }
         h.stop()
     }
-    asked.stop()
     fact(mut text, "")
     fact(mut text, r.problem)
     fact(mut text, "${r.client}")
+    fact(mut text, asked.sources[1].net.way())
+    asked.stop()
     text.push("$REPORT\0")
     if app.sys.C.term_run(text) == 0 { 0 } else { 1 }
 }

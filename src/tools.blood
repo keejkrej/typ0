@@ -1,20 +1,18 @@
 /// The tool list the model sees, and the calls that finish at once.
 namespace app.tools
 
-/// JSON array of OpenAI function tools: read, write, edit, bash, grep, glob, list, fetch, script.
+/// JSON array of OpenAI function tools: read, write, edit, bash, grep, glob, list, fetch.
 /// `search`: also the web search, which needs a gateway key.
 pub fn schemas(search: bool) -> str {
     let base: str = r#"[{"type":"function","function":{"name":"read","description":"Read a file; pictures, PDFs and notebooks too. A large source file gives an outline and its first 80 lines; then take all the parts you need in one call with ranges, or outline:false for the whole file. Read before editing; batch independent calls in one step.","parameters":{"type":"object","properties":{"path":{"type":"string"},"ranges":{"type":"string","description":"Lines, as in 30-110,200-270"},"offset":{"type":"integer"},"limit":{"type":"integer"},"outline":{"type":"boolean"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Create or overwrite a file. Read it first.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"then":{"type":"string","description":"Command to run once this step's changes are in, such as the tests. Give it with the last change."}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace text. Read first; use edits for several changes in one call.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}},"then":{"type":"string","description":"As in write."}},"required":["path"]}}},{"type":"function","function":{"name":"bash","description":"Run a command in the workspace folder, without a cd.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"},"outside":{"type":"boolean","description":"Ask the user to run it without the sandbox"}},"required":["command"]}}},{"type":"function","function":{"name":"grep","description":"Search file contents.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"},"context":{"type":"integer"},"max":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"glob","description":"Find files by glob.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"list","description":"List a directory.","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"fetch","description":"Fetch a URL as text.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}]"#
-    let script_schema: str = app.script.schema()
     let skill_schema: str = app.skills.schema()
     let task_schema: str = app.subagent.schema()
     let ask_schema: str = app.question.schema()
     let job_schema: str = app.monitor.schema()
     let web_schema: str = if search { app.websearch.schema() } else { "" }
     let memory_schema: str = app.rules.schema()
-    let out = std.bytes.Bytes.with_capacity(base.len() + script_schema.len() + skill_schema.len() + task_schema.len() + ask_schema.len() + job_schema.len() + web_schema.len() + memory_schema.len() + 24)
+    let out = std.bytes.Bytes.with_capacity(base.len() + skill_schema.len() + task_schema.len() + ask_schema.len() + job_schema.len() + web_schema.len() + memory_schema.len() + 24)
     out.push_str_range(base, 0, base.len() - 1)
-    append_schema(mut out, script_schema)
     append_schema(mut out, skill_schema)
     append_schema(mut out, task_schema)
     append_schema(mut out, ask_schema)
@@ -54,7 +52,7 @@ priv fn search_call(f: (str, str) -> app.types.ToolResult, a: str, b: str) -> ap
     f(a, b)
 }
 
-priv const KNOWN: str = " read write edit bash grep glob list fetch script skill task ask_user job search_web mcp remember "
+priv const KNOWN: str = " read write edit bash grep glob list fetch skill task ask_user job search_web mcp remember "
 
 pub fn known(name: str) -> bool {
     !name.contains(" ") && KNOWN.contains(" $name ")
@@ -72,7 +70,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             label: "Not run"
         }
     }
-    if !app.tools.known(name) || name == "script" || name == "task" || name == "mcp" {
+    if !app.tools.known(name) || name == "task" || name == "mcp" {
         return app.types.ToolResult {
             ok: false
             output: cat(name)

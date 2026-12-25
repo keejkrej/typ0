@@ -38,7 +38,7 @@ pub fn open(mut r: Run, cwd: str, copies: bool) -> str needs { app.sys.C, std.sy
     r.dir = "${r.runs}/$id"
     std.sys.Fs.create_dir_mode(r.dir, 448) ?? ()
     // It fails too when another one that starts now takes the new folder for a leftover.
-    if app.sys.C.hold("${r.dir}/lock") != 0 { return "cannot use ${r.dir}" }
+    if app.sys.C.hold("${r.dir}/lock") < 0 { return "cannot use ${r.dir}" }
     app.sys.C.proc_log("${r.dir}/commands")
     r.id = id
     ""
@@ -57,7 +57,7 @@ pub fn project_end(dir: str) -> u64 needs { std.sys.Fs } {
 
 /// Nobody holds the lock of a process that is gone.
 priv fn clean_up(runs: str, name: str) needs { app.sys.C, std.sys.Fs } {
-    if app.sys.C.hold("$runs/$name/lock") != 0 { return }
+    if app.sys.C.hold("$runs/$name/lock") < 0 { return }
     for row in (std.sys.Fs.read_text("$runs/$name/commands") ?? "").split("\n") {
         let gap = row.find(" ") ?? continue
         let first: view str = row[..gap]

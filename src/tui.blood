@@ -27,6 +27,7 @@ priv const BANG_BYTES: u64 = 1_000_000
 priv const MENU_NONE: u8 = 0
 priv const MENU_SLASH: u8 = 1
 priv const MENU_MODELS: u8 = 2
+priv const MENU_LOGIN: u8 = 3
 priv const MENU_FILES: u8 = 4
 priv const MENU_EFFORT: u8 = 5
 priv const MENU_MODE: u8 = 6
@@ -98,8 +99,8 @@ priv struct App {
     armed_until: u64 = 0
     /// The program asks for a key: `secret` takes the keys, and `comp` keeps what the user wanted to say.
     login: bool = false
-    /// The question has closed, and nothing was typed since.
-    just_closed: bool = false
+    /// The question has closed a moment ago, and nothing was typed since.
+    closed_until: u64 = 0
     secret: app.composer.Composer = app.composer.Composer.new()
     /// Prompts on their way back to the box, or, when `held`, those that go out once the key works.
     back: str = ""
@@ -109,6 +110,8 @@ priv struct App {
     warmed: bool = false
     catalog: app.catalog.Catalog = app.catalog.Catalog {}
     want_models: bool = false
+    /// Until then text is not for the list that has opened by itself, but for the prompt.
+    fresh_until: u64 = 0
     /// A name for /model that no list knows.
     want_model: str = ""
     /// The last turn failed: another model or key goes on with it.
@@ -118,9 +121,11 @@ priv struct App {
     /// The model whose running context Ollama was asked for.
     asked_context: str = ""
     warned_context: bool = false
-    /// Whose key `login` waits for, "" for the gateway.
-    login_name: str = ""
-    /// The question to the gateway about a new key, or for /credits about the one in use.
+    /// Whose key `login` waits for.
+    whose: app.login.Account = app.login.Account {}
+    /// There is a key already for `whose`.
+    has_key: bool = false
+    /// The question to the server about a new key, or for /credits about the one in use.
     check: app.login.Check = app.login.Check {}
     theme: u64 = 0
     theme_chosen: bool = false
@@ -196,18 +201,27 @@ priv fn app_prev_cut(s: str, end: u64) -> u64 {
 
 /// Whether the model in use can be asked. When not, says why, or asks for the key that is missing.
 @inline(never)
-priv fn app_ready(mut ui: App) -> bool needs { std.sys.Env } {
+priv fn app_ready(mut ui: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     let r = app.providers.route(ui.a.cfg, ui.a.cfg.model)
     if r.problem.is_empty() { return true }
     // A question that is open already is answered first.
-    if r.base.is_empty() { app_notice_block(mut ui, r.problem, true) } else if !ui.login { app_ask_key(mut ui, r.name) }
+    if r.base.is_empty() { app_notice_block(mut ui, r.problem, true) } else if !ui.login {
+        if r.name.is_empty() { app_open_providers(mut ui) } else { app_ask_key(mut ui, app.login.Account { name: r.name }) }
+    }
     false
 }
 
 @inline(never)
-priv fn app_ask_key(mut ui: App, name: str) {
+priv fn app_open_providers(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
+    ui.login = false
+    app_show_menu(mut ui, "connect a provider", app.login.items(ui.a.cfg), "↑↓ navigate    enter choose    esc not now", 14, MENU_LOGIN)
+    ui.paint_dirty = true
+}
+
+@inline(never)
+priv fn app_ask_key(mut ui: App, move whose: app.login.Account) {
     app_close_menu(mut ui)
-    ui.login_name = name.clone()
+    ui.whose = whose
     ui.login = true
     ui.secret.secret = true
     ui.secret.set("")
@@ -224,8 +238,8 @@ priv fn app_ask_key(mut ui: App, name: str) {
 priv fn app_leave_key(mut ui: App, now: u64) {
     ui.login = false
     ui.held = false
-    ui.just_closed = true
-    ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
+    ui.closed_until = std.u64.saturating_add(now, QUIET_MS)
+    ui.quiet_until = ui.closed_until
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -348,9 +362,14 @@ priv fn app_composer_view(ui: App, cols: u64) -> app.composer.View {
 
 @inline(never)
 priv fn app_key_rows(ui: App, cols: u64, now: u64) -> Vec<str> {
-    let ask = "Paste your API key for ${if ui.login_name.is_empty() { app.login.WHERE } else { ui.login_name }}\n"
-    if ui.check.busy() { ask.push("${app.login.ASKING} (${app.activity.time_text(app_now_sub(now, ui.check.since))})    esc stops") }
-    else { ask.push("enter save    esc not now; /model also has models on your own computer") }
+    let ask = "${app.login.question(ui.whose)}\n"
+    let place = ui.check.where_to()
+    if !place.is_empty() { ask = "$place\nesc stops" }
+    else if ui.check.busy() { ask.push("${app.login.asking(ui.check.account.name)} (${app.activity.time_text(app_now_sub(now, ui.check.since))})    esc stops") }
+    else {
+        ask.push("enter save    esc not now")
+        if !ui.whose.base.is_empty() { ask.push("    enter alone: it needs no key") } else if ui.has_key { ask.push("    enter alone keeps the key in use") }
+    }
     let rows: Vec<str> = [""]
     for row in app.width.wrap(ask, cols, "  ", "  ") { rows.push(app.style.paint(app.style.DIM, row)) }
     // What is typed stays in a small window.
@@ -522,6 +541,7 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
         app_push_row(mut out, app.width.fit(hint, cols))
     } else {
         let model = app.models.short_name(ui.a.cfg.model)
+        if ui.a.cfg.model.starts_with("chatgpt/") { model.push(" on your ChatGPT plan") }
         if ui.a.msgs.len() == 0 && ui.turn_started_ms == 0 && ui.help_hint {
             app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  @ files · / commands · ! shell"), cols))
             app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  enter send · tab complete · ctrl+o last turn · /help"), cols))
@@ -798,7 +818,7 @@ priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn app_sync_context(mut ui: App) needs { std.sys.Env } {
+priv fn app_sync_context(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     let set = app.providers.route(ui.a.cfg, ui.a.cfg.model).context
     ui.a.context = if set > 0 { set } else { ui.catalog.context_of(ui.a.cfg.model) }
 }
@@ -812,7 +832,7 @@ priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
     for m in ui.catalog.models {
         items.push(app.menu.Item {
             name: if m.label.is_empty() { m.id.clone() } else { "${m.id}  ·  ${m.label}" },
-            about: if m.context == 0 { "" } else { "${app.models.tokens_text(m.context)} context" },
+            about: if m.context == 0 { "context unknown" } else { "${app.models.tokens_text(m.context)} context" },
             tail: if m.subscription { "subscription" } else { app.models.prices(m) },
             value: m.id.clone(),
         })
@@ -823,10 +843,11 @@ priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
 @inline(never)
 priv fn app_open_models_menu(mut ui: App) {
     app_show_menu(mut ui, "models   dollars per million tokens in / out", app_models_items(ui), "", 10, MENU_MODELS)
-    if ui.want_model.is_empty() { ui.menu.select(ui.a.cfg.model) } else { ui.menu.set_filter(std.mem.take(mut ui.want_model)) }
+    ui.menu.set_filter(std.mem.take(mut ui.want_model))
+    ui.menu.select(ui.a.cfg.model)
 }
 
-priv fn app_ask_models(mut ui: App) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
+priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.catalog.start_all(ui.a.cfg)
     if ui.catalog.models.is_empty() {
         ui.want_models = true
@@ -1061,14 +1082,14 @@ priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
         app_notice_block(mut ui, "Could not load models", true)
         // Without a list the user has to know.
         let name = std.mem.take(mut ui.want_model)
-        if !name.is_empty() { app_set_model(mut ui, name, app.sys.C.now_ms()) }
+        if !name.is_empty() && !name.ends_with("/") { app_set_model(mut ui, name, app.sys.C.now_ms()) }
     } else if failed.len() > 0 && !failed[0].is_empty() {
         app_flash_note(mut ui, "No model list from ${std.text.join(failed, ", ")}", app.sys.C.now_ms())
     }
 }
 
 /// Ollama tells the context of a model only while it runs, so this waits for the first words of a reply.
-priv fn app_ask_context(mut ui: App) needs { app.sys.C } {
+priv fn app_ask_context(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.a.route.name != "ollama" || ui.a.route.context > 0 || ui.asked_context == ui.a.cfg.model { return }
     ui.asked_context = ui.a.cfg.model.clone()
     ui.catalog.ask_context(ui.a.route)
@@ -1496,7 +1517,15 @@ priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys
         app_notice_block(mut ui, "Could not save the model", true)
     }
     if ui.a.context == 0 { ui.catalog.start(ui.a.cfg) }
-    app_go_on(mut ui, now)
+    app_connected(mut ui, now)
+}
+
+/// What waited for a key or a model goes out.
+priv fn app_connected(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.held {
+        ui.held = false
+        app_send_prompt(mut ui, std.mem.take(mut ui.back), now)
+    } else { app_go_on(mut ui, now) }
 }
 
 /// With another model or key: a failure that is waited out is tried again at once, and a turn that ended with one goes on.
@@ -1570,6 +1599,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
     if !has { return }
     match kind {
         MENU_MODELS => { app_set_model(mut ui, value, now) }
+        MENU_LOGIN => { app_cmd_login(mut ui, app.login.Account { name: value }, "", now) }
         MENU_EFFORT => { app_set_effort(mut ui, value, now) }
         MENU_MODE => {
             if app_parse_mode_name(value) is .Some(m) { app_set_mode(mut ui, m) }
@@ -1610,53 +1640,74 @@ priv fn app_cycle_mode(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-/// The gateway has to accept its key before that is saved; nobody asks a provider.
-priv fn app_take_key(mut ui: App, key: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+/// The server has to accept the key before that is saved. Without one it is asked with the key it has.
+priv fn app_take_key(mut ui: App, whose: app.login.Account) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.check.stop()
-    if key.is_empty() { return }
-    if ui.login_name.is_empty() {
-        ui.check = app.login.start(ui.a.cfg.base, key)
-        ui.check.fresh = true
-    } else { app_use_key(mut ui, ui.login_name.clone(), key, app.login.Verdict {}, now) }
+    ui.check = app.login.start(ui.a.cfg, whose)
+    ui.check.fresh = true
 }
 
 @inline(never)
 priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let key = ui.check.key.clone()
+    let whose = ui.check.account.clone()
     let .Some(v) = ui.check.poll() else { return }
     if ui.check.fresh {
-        app_use_key(mut ui, "", key, v, now)
+        app_use_key(mut ui, whose, v, now)
         return
     }
     app_notice_block(mut ui, if v.text.is_empty() { "Could not read credits" } else { v.text }, !v.good)
 }
 
-/// Goes on with a key that works. After a no the question stays.
+/// Goes on with a key that works, or first to the models of the provider. After a no the question stays.
 @inline(never)
-priv fn app_use_key(mut ui: App, name: str, key: str, move v: app.login.Verdict, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_use_key(mut ui: App, whose: app.login.Account, move v: app.login.Verdict, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let works = v.good
     let keep = v.keep
-    v.save(name, key)
+    let name = whose.name
+    v.save(whose)
     app_notice_block(mut ui, v.text, !v.good)
     if !keep { return }
-    if name.is_empty() { ui.a.cfg.key = key.clone() } else { ui.a.cfg.providers = app.config.load().providers }
-    ui.catalog.stop()
-    ui.catalog = app.catalog.Catalog {}
+    if !name.is_empty() { ui.a.cfg.providers = app.config.load().providers } else if !whose.key.is_empty() { ui.a.cfg.key = whose.key.clone() }
+    ui.catalog.forget(name)
     // By now the question may be closed, about another provider, or have the start of another key in it.
     let held = ui.held
     if ui.login {
-        if ui.login_name != name || !ui.secret.text.is_empty() { return }
+        if ui.whose.name != name || !ui.secret.text.is_empty() { return }
         app_leave_key(mut ui, now)
     }
     if !works { return }
-    if held { app_send_prompt(mut ui, std.mem.take(mut ui.back), now) } else { app_go_on(mut ui, now) }
+    ui.held = held
+    let model = ui.a.cfg.model.clone()
+    let same = app.providers.name_of(ui.a.cfg, model) == name
+    let listed = !v.models.is_empty()
+    let newest = if listed { v.models[0].id.clone() } else { "" }
+    if listed { ui.catalog.put(ui.a.cfg, name, std.mem.take(mut v.models)) }
+    // A turn that stopped for its key goes on with its model, also when the list does not know that one.
+    let unknown = listed && !ui.stuck && !ui.catalog.has(model)
+    if same && unknown {
+        // The gateway writes "claude-sonnet-5.6" where Anthropic has "claude-sonnet-5-6".
+        let dashed = model.replace(".", "-")
+        ui.a.cfg.model = if ui.catalog.has(dashed) { dashed } else { newest }
+        app_sync_context(mut ui)
+    }
+    if !same || unknown {
+        if listed || name.is_empty() || name == "openrouter" {
+            // The list opens a moment later, and not at all under the hands of somebody who already types.
+            ui.want_model = if name.is_empty() { "" } else { "$name/" }
+            ui.want_models = true
+            ui.catalog.start_all(ui.a.cfg)
+            app_stick_note(mut ui, "Loading models")
+        }
+        return
+    }
+    app_connected(mut ui, now)
 }
 
 @inline(never)
 priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if typed.trim().is_empty() { return }
     if !app_ready(mut ui) {
-        ui.held = ui.login
+        ui.held = ui.login || ui.menu_kind == MENU_LOGIN
         app_put_back(mut ui, typed)
         return
     }
@@ -1700,7 +1751,7 @@ priv fn app_cmd_copy(mut ui: App, now: u64) needs { app.sys.C } {
 
 @inline(never)
 priv fn app_cmd_status(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${if ui.a.cfg.effort.is_empty() { "default" } else { ui.a.cfg.effort }}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nsandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}\ncontext ${app_context_pct(ui)}% of ${app.models.tokens_text(if ui.a.context > 0 { ui.a.context } else { 128_000 })} tokens\ncost ${app.activity.cost_text(ui.a.spent)}"
+    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${if ui.a.cfg.effort.is_empty() { "default" } else { ui.a.cfg.effort }}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nsandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}\ncontext ${app_context_pct(ui)}% of ${if ui.a.context > 0 { app.models.tokens_text(ui.a.context) } else { "an unknown size, taken for 128K" }} tokens\ncost ${app.activity.cost_text(ui.a.spent)}"
     let rows = app.activity.notice(text, false, ui.scr.cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
@@ -1760,18 +1811,27 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
 }
 
 @inline(never)
-priv fn app_cmd_login(mut ui: App, name: str, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if name.is_empty() && (rest == "codex" || rest == "claude-agent") {
+priv fn app_cmd_login(mut ui: App, asked: app.login.Account, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if asked.name.is_empty() && (rest == "codex" || rest == "claude-agent") {
         app_notice_block(mut ui, "In your shell, run typ0 login $rest", false)
         return
     }
-    let .Some((name, key)) = app.login.read(ui.a.cfg, name, rest) else {
-        app_notice_block(mut ui, app.login.NOBODY, true)
-        ui.secret.set("")
-        return
+    let whose = match app.login.read(ui.a.cfg, asked, rest) {
+        .Ok(a) => a,
+        .Err(why) => {
+            // An empty line at "Another server" only asks for its address.
+            if rest.is_empty() { app_ask_key(mut ui, asked.clone()) } else { app_notice_block(mut ui, why, true) }
+            ui.secret.set("")
+            return
+        }
     }
-    app_ask_key(mut ui, name)
-    app_take_key(mut ui, key, now)
+    let name = whose.name
+    app_ask_key(mut ui, whose.clone())
+    let key = if name.is_empty() { ui.a.cfg.key.clone() } else { app.providers.server(ui.a.cfg, name).key }
+    ui.has_key = !key.is_empty() && whose.base.is_empty()
+    // A key in the environment stays there; the settings get its name.
+    if whose.key.is_empty() && whose.base.is_empty() && app.providers.name_of(ui.a.cfg, "$name/").is_empty() { whose.key = app.providers.variable(name) }
+    if !whose.key.is_empty() || app.providers.is_local(name) || name == app.chatgpt.NAME { app_take_key(mut ui, whose) }
 }
 
 @inline(never)
@@ -1835,10 +1895,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 ui.spinner_word = "Working"
             }
         }
-        .Login => { app_cmd_login(mut ui, "", rest, now) }
+        .Login => { if rest.is_empty() { app_open_providers(mut ui) } else { app_cmd_login(mut ui, app.login.Account {}, rest, now) } }
         .Logout => {
             // The answer about a key would sign in again.
             ui.check.stop()
+            if rest == app.chatgpt.NAME {
+                ui.check = app.login.leave()
+                return
+            }
             if rest.is_empty() { ui.a.cfg.key = "" }
             let done = (rest.is_empty() || app.providers.is_name(ui.a.cfg, rest)) && app.config.save_key(rest, "")
             app_notice_block(mut ui, if done { "Signed out" } else { "Could not clear the API key" }, !done)
@@ -1858,10 +1922,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_open_prompt_menu(mut ui)
         }
         .Credits => {
-            if ui.a.cfg.key.is_empty() { app_ask_key(mut ui, "") } else {
+            if ui.a.cfg.key.is_empty() { app_ask_key(mut ui, app.login.Account {}) } else {
                 // A new key that is looked at brings its own credits.
-                if !ui.check.busy() { ui.check = app.login.start(ui.a.cfg.base, ui.a.cfg.key) }
-                app_flash_note(mut ui, app.login.ASKING.clone(), now)
+                if !ui.check.busy() { ui.check = app.login.start(ui.a.cfg, app.login.Account {}) }
+                app_flash_note(mut ui, app.login.asking(""), now)
             }
         }
         .Theme => {
@@ -1918,6 +1982,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if line.trim().is_empty() { return }
     let line = if app.login.is_line(line) { line.trim() } else { line.clone() }
+    if app.login.is_key(line) {
+        app_cmd_login(mut ui, app.login.Account {}, line, now)
+        return
+    }
     if line.byte(0) != '/' && line.byte(0) != '!' { app.prompts.add(ui.cwd, app.images.unlabel(line, ui.a.pics)) }
     if line.byte(0) == '/' {
         match app.commands.parse(line) {
@@ -1982,19 +2050,21 @@ priv fn app_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C,
         app_leave_key(mut ui, now)
         return
     }
+    if k is .Enter && ui.secret.text.trim_view().is_empty() && !ui.check.busy() && (ui.has_key || !ui.whose.base.is_empty() || ui.whose.name == app.chatgpt.NAME) { app_take_key(mut ui, ui.whose.clone()) }
     if ui.secret.key(k) != .Submit { return }
     let line = ui.secret.full().trim()
+    let asked = ui.whose.clone()
     // A server on the net gives long keys, so "continue" is none.
-    let word = line.len() < 20 && app.providers.route(ui.a.cfg, "${ui.login_name}/").base.starts_with("https:")
-    if word || line.starts_with("/") || !app.login.is_secret(line) {
+    let base = if asked.name.is_empty() { ui.a.cfg.base.clone() } else if asked.base.is_empty() { app.providers.server(ui.a.cfg, asked.name).base } else { asked.base.clone() }
+    let word = line.len() < 20 && base.starts_with("https:")
+    if !app.login.is_address(line) && (word || line.starts_with("/") || !app.login.is_secret(line)) {
         // A command, or a prompt, which may come back here to wait.
         app_leave_key(mut ui, now)
         app_run_line(mut ui, line, now)
     } else {
-        let asked = ui.login_name.clone()
         app_cmd_login(mut ui, asked, line, now)
         // Whatever name the line had: a second key is for the question that showed.
-        if !ui.login { ui.login_name = asked }
+        if !ui.login { ui.whose = asked }
     }
 }
 
@@ -2077,6 +2147,18 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
     }
     if app_sessions_key(mut ui, k) { return }
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
+    if ui.menu_kind == MENU_LOGIN && k is .Text(_) | .Paste(_) {
+        // It may be a key, which must not show: the question for its provider takes it, or for the one that is chosen.
+        let name = if app_picked(ui) is .Some(item) && !app.providers.is_local(item.value) { item.value.clone() } else { "" }
+        let typed = match k {
+            .Text(t) | .Paste(t) => t.trim(),
+            _ => "",
+        }
+        if app.providers.owner("", typed) is .Some(owner) { name = owner }
+        app_ask_key(mut ui, app.login.Account { name: name })
+        app_login_key(mut ui, k, now)
+        return
+    }
     if k is .Esc {
         if ui.menu_kind == MENU_FILES { ui.mention = Mention {} }
         app_close_menu(mut ui)
@@ -2190,10 +2272,10 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     }
     ui.help_hint = false
     if !ui.warmed && !(k is .Ctrl(_)) {
-        // libcurl costs 9 MB: load it and connect while the user types, not at start.
+        // Connect while the user types, not at start.
         ui.warmed = true
         let route = app.providers.route(ui.a.cfg, ui.a.cfg.model)
-        if !route.client && route.problem.is_empty() { app.sys.C.net_warm("${route.base}/models") }
+        if !route.client && route.problem.is_empty() { app.net.warm("${route.base}/models", true) }
         ui.catalog.start(ui.a.cfg)
     }
     // A panel that came while the details covered it shows only when this key closes them.
@@ -2203,12 +2285,12 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         _ => "",
     }
     let secret = typed.len() >= 20 && app.login.is_secret(typed)
-    if ui.just_closed && now < ui.quiet_until {
+    if now < ui.closed_until {
         // This was for the question, which has closed a moment ago, maybe by itself.
         if k is .Enter { return }
-        if secret { app_ask_key(mut ui, ui.login_name.clone()) }
+        if secret { app_ask_key(mut ui, ui.whose.clone()) }
     }
-    if !typed.is_empty() { ui.just_closed = false }
+    if !typed.is_empty() { ui.closed_until = 0 }
     // Whoever types while a turn ends for its key does not mean the question. Who pastes a key or wants to leave does.
     if ui.login && ui.under is .None && (now >= ui.quiet_until || secret || k is .Esc || (k is .Ctrl(c) && c == 'c')) {
         if secret { ui.quiet_until = 0 }
@@ -2310,6 +2392,7 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         .Up => app_load_history(mut ui),
         _ => {}
     }
+    if ui.menu_kind == MENU_MODELS && now < ui.fresh_until && !typed.is_empty() { app_close_menu(mut ui) }
     if ui.menu_kind != MENU_NONE {
         app_handle_menu_key(mut ui, k, now)
         return
@@ -2691,7 +2774,7 @@ priv fn app_tell(mut ui: App) {
 }
 
 @inline(never)
-priv fn app_turn_end(mut ui: App, now: u64) needs { std.sys.Fs, app.sys.C, std.sys.Env } {
+priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
@@ -2717,7 +2800,7 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { std.sys.Fs, app.sys.C, std.s
         // Nothing takes the place of a question that is open, or of a /login that is being written.
         if !ui.login && !app.login.is_line(ui.comp.text) {
             if key {
-                app_ask_key(mut ui, name)
+                app_ask_key(mut ui, app.login.Account { name: name })
                 ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
             } else if ui.stuck && waiting {
                 ui.catalog.start_all(ui.a.cfg)
@@ -2856,7 +2939,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
     if args.pick { app_open_picker(mut ui, args.prompt) }
     if args.action is .Login {
-        app_cmd_login(mut ui, "", args.prompt, start_ms)
+        if args.prompt.is_empty() { app_open_providers(mut ui) } else { app_cmd_login(mut ui, app.login.Account {}, args.prompt, start_ms) }
     } else if !args.prompt.is_empty() && !args.pick {
         app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
     }
@@ -2889,19 +2972,22 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         // Under a panel nobody would see which menu takes the keys.
         if ui.menu_kind != MENU_NONE && (ui.has_approval || ui.ask is .Some(_)) { app_close_menu(mut ui) }
+        // Nobody connects any more.
+        if ui.held && !ui.login && !ui.want_models && ui.menu_kind != MENU_LOGIN && ui.menu_kind != MENU_MODELS { ui.held = false }
         if !ui.back.is_empty() { app_put_back(mut ui, "") }
         if ui.want_models && ui.quiet_until == 0 && !ui.catalog.models.is_empty() {
             ui.want_models = false
             app_clear_note(mut ui)
             app_open_models_menu(mut ui)
+            ui.fresh_until = std.u64.saturating_add(now0, QUIET_MS)
             ui.paint_dirty = true
         }
         if ui.draft_due > 0 && now0 >= ui.draft_due { app_save_draft(mut ui) }
         if app_should_paint(ui, now0) {
             app_draw(mut ui, now0)
         }
-        if args.once && !ui.login {
-            if ui.a.cfg.key.is_empty() { ui.exit_code = 1 }
+        if args.once && !ui.login && !ui.want_models && ui.menu_kind == MENU_NONE {
+            if !app.providers.route(ui.a.cfg, ui.a.cfg.model).problem.is_empty() { ui.exit_code = 1 }
             break
         }
         let timeout = app_timeout(ui, now0)
